@@ -130,3 +130,6 @@ entry fn_80180598
 # A `skip` line is a skip hook: int rt_skip_XXXXXXXX(c) runs first, and nonzero makes the function return
 # at once (ppcrecomp.py).
 skip fn_8003CA20
+# fn_80174E28: called at the end of fn_801803D0 (the 3D projection) right after the library's cull planes are
+# built; hle.c turns them outwards a little, so big models' parts aren't dropped while still on screen.
+entry fn_80174E28

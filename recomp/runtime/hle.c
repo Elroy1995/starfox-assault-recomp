@@ -1035,7 +1035,34 @@ static int wide_view(uint32_t cam) {
     return w >= 632.0f || (g_game_state == 22 && w >= 300.0f);
 }
 
+/* Culling margin. The draw functions cull an object when its bounding sphere is wholly outside the
+ * camera's side planes (fn_80068C7C and its like: half-angle sine and cosine at +0x94/+0x98, negated at
+ * +0x9C/+0xA0, the height's share at +0x20), and many spheres are smaller than their models, so things
+ * vanished and reappeared at the edges of the picture as the camera turned (on the console too; more
+ * noticeable in widescreen and VS). fn_800182F0 stores those values, then calls fn_8015F068 again
+ * (returning to 0x800184C8) for the projection: there they're rewritten for a half-angle SFA_CULL_MARGIN
+ * degrees wider (default 25, at most 85; 0 = the game's own). The picture and projection don't change;
+ * only objects just off screen are drawn as well. */
+static void cull_margin(Ctx *c) {
+    static double margin = -10000;
+    if (margin < -1000) margin = getenv("SFA_CULL_MARGIN") ? atof(getenv("SFA_CULL_MARGIN")) : 25.0;
+    uint32_t cam = c->r[29];
+    if (margin == 0 || !ppc_is_ram(cam)) return;
+    int fov = (int16_t)rd16(cam + 0x14);
+    if (fov <= 1 || fov >= 0x7FFF) return;
+    const double pi = 3.14159265358979323846;
+    double half = fov * 0.5 * pi / 32768.0 + margin * pi / 180.0;
+    if (half > 85.0 * pi / 180.0) half = 85.0 * pi / 180.0;
+    if (half < 0.02) half = 0.02;
+    float sn = (float)sin(half), cs = (float)cos(half);
+    wr32(cam + 0x94, f2u(sn));
+    wr32(cam + 0x98, f2u(cs));
+    wr32(cam + 0x9C, f2u(-sn));
+    wr32(cam + 0xA0, f2u(-cs));
+}
+
 void rt_hook_8015F068(Ctx *c) {
+    if (c->lr == 0x800184C8u) { cull_margin(c); return; }
     static int on = -1;
     if (on < 0) on = !getenv("SFA_WIDE_CAMERA") || atoi(getenv("SFA_WIDE_CAMERA")) != 0;
     if (!g_widescreen || !on || c->lr != 0x80018408u) return;
@@ -1076,10 +1103,61 @@ static void widen_projection(Ctx *c) {
     c->f[1].ps0 = c->f[1].ps0 / sy;
 }
 
+static void proj_debug(Ctx *c, const char *which) {
+    static int dbg = -1; static uint32_t seen[64]; static int n;
+    if (dbg < 0) dbg = getenv("SFA_PROJ_DEBUG") != NULL;
+    if (!dbg || g_game_state != 22) return;
+    uint32_t key = c->lr ^ ((uint32_t)which[0] << 24);
+    for (int i = 0; i < n; i++) if (seen[i] == key) return;
+    if (n < 64) seen[n++] = key;
+    uint32_t cam = rd32(0x80385190u);
+    printf("[proj] %s from %08x fov %d f1 %.3f cam w %.0f%s", which, c->lr, (int)(int32_t)c->r[3], c->f[1].ps0,
+           ppc_is_ram(cam) ? u2f(rd32(cam + 0x18)) : -1.0f, "\n");
+    fflush(stdout);
+}
 void rt_hook_801803D0(Ctx *c) {
+    proj_debug(c, "proj");
     if (c->lr == 0x8003DA40u || c->lr == 0x800AEB4Cu || c->lr == 0x800AEA50u) widen_projection(c);
 }
 
 void rt_hook_80180598(Ctx *c) {
+    proj_debug(c, "lens");
     if (c->lr >= 0x800ACF04u && c->lr < 0x800AF724u) widen_projection(c); /* only the cutscene camera calls it */
+}
+
+/* The graphics library's cull planes. fn_801803D0 (the 3D projection) ends by building, at 0x802FA0F0, the four
+ * side planes of the view (through the eye; plane k is column k: x row 0, y row 1, z row 2) from the projection,
+ * then calls fn_80174E28 (returning to 0x80180564). The library drops each model part whose bounding sphere is
+ * wholly outside one of them (fn_801626CC and its like), and big models such as the Great Fox have parts whose
+ * spheres are smaller than the part: on the Great Fox VS map whole hull sections vanished while still on screen
+ * at the sides as the camera turned. So the planes are turned outwards here by SFA_CULL_MARGIN degrees too
+ * (default 25; the view itself is unchanged), and only parts well off screen are dropped. SFA_PROJ_DEBUG=1
+ * logs the planes in a match. */
+void rt_hook_80174E28(Ctx *c) {
+    if (c->lr != 0x80180564u) return;
+    static double margin = -10000;
+    if (margin < -1000) margin = getenv("SFA_CULL_MARGIN") ? atof(getenv("SFA_CULL_MARGIN")) : 25.0;
+    static int dbg = -1, n;
+    if (dbg < 0) dbg = getenv("SFA_PROJ_DEBUG") != NULL;
+    if (margin != 0) {
+        const double pi = 3.14159265358979323846, add = margin * pi / 180.0;
+        for (int k = 0; k < 4; k++) {
+            uint32_t ax = 0x802FA0F0u + 4 * (uint32_t)k + (k & 1 ? 16u : 0u); /* x (planes 0, 2) or y (1, 3) */
+            uint32_t az = 0x802FA0F0u + 32 + 4 * (uint32_t)k;
+            double nx = u2f(rd32(ax)), nz = u2f(rd32(az)), len = sqrt(nx * nx + nz * nz);
+            if (len < 1e-6) continue;
+            /* the normal (nx, nz) = len * (cos h, sin h) for a half-angle h: make it h + margin */
+            double h = atan2(nz, fabs(nx)) + add;
+            if (h > 89.0 * pi / 180.0) h = 89.0 * pi / 180.0;
+            wr32(ax, f2u((float)(len * cos(h) * (nx < 0 ? -1.0 : 1.0))));
+            wr32(az, f2u((float)(len * sin(h))));
+        }
+    }
+    if (dbg && g_game_state == 22 && n < 4) {
+        n++;
+        for (int r = 0; r < 4; r++)
+            printf("[planes]   %.4f %.4f %.4f %.4f\n", u2f(rd32(0x802FA0F0u + 16 * r)), u2f(rd32(0x802FA0F4u + 16 * r)),
+                   u2f(rd32(0x802FA0F8u + 16 * r)), u2f(rd32(0x802FA0FCu + 16 * r)));
+        fflush(stdout);
+    }
 }

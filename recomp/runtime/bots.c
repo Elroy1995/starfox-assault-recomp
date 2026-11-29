@@ -311,6 +311,15 @@ void rt_hook_8007FE88(Ctx *c) {
     if (!ppc_is_ram(obj)) return;
     uint32_t port = rd8(obj + 0x1FA);
     if (port >= NPLAYERS) return;
+    {
+        static uint8_t chars[NPLAYERS] = {0xFF, 0xFF, 0xFF, 0xFF};
+        uint8_t ch = rd8(obj + 0x1FB);
+        if (ch != chars[port] && getenv("SFA_BOTS_DEBUG")) {
+            chars[port] = ch;
+            printf("[bots] player %u plays character %u\n", port + 1, ch);
+            fflush(stdout);
+        }
+    }
     if (port == 0) {
         g_frame++;
         static uint32_t next_report; /* with SFA_BOTS: the score table (0x802A2E63, one byte per port) */
@@ -655,6 +664,21 @@ static uint32_t bots_rand(void) {
 }
 static uint32_t g_join_session[NPLAYERS], g_join_ms[NPLAYERS];
 static int g_steps[NPLAYERS];           /* right-presses before picking: the random character */
+/* Character-screen timings (ms): after joining, the wait before stepping to a character, the time per
+ * step (a press for a third of it), and the least time between A presses (pick, handicap, ready). The first
+ * two were 900 and 450 (300 for steps a person asks for), which made the character a person picks for a bot
+ * show late; with 150 and 150 every bot still got the character its steps gave (the character each played,
+ * +0x1FB of its player object). The A presses stay 1.5 s apart: 0.6 s still got bots ready (they keep
+ * pressing A), but some presses were lost, so a bot taken out later miscounted its steps and stayed in.
+ * SFA_CS_TIMES=<join>,<step>,<A> (testing) sets them. */
+static int g_cs_join = 300, g_cs_step = 200, g_cs_agap = 1500;
+static void cs_times(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *e = getenv("SFA_CS_TIMES");
+    if (e) sscanf(e, "%d,%d,%d", &g_cs_join, &g_cs_step, &g_cs_agap);
+}
 /* Choosing a bot's character. Z adds a bot and hands its character choice to the person who pressed
  * it: their stick or D-pad left/right step the bot's character, A picks it, Z again picks one at random
  * (so Z, Z gives a random bot), and 20 s without a choice picks at random too. Meanwhile their own slot
@@ -675,7 +699,8 @@ static void end_choice(int random, uint32_t now_ms) {
     if (random) {
         g_choice[b] = CHOICE_RANDOM;
         g_steps[b] = (int)(bots_rand() % 6);
-        g_join_ms[b] = now_ms - 900; /* already joined: straight to the random steps */
+        cs_times();
+        g_join_ms[b] = now_ms - (uint32_t)g_cs_join; /* already joined: straight to the random steps */
     } else {
         g_choice[b] = CHOICE_PICKED;
         g_picked_ms[b] = now_ms;
@@ -689,8 +714,9 @@ static void end_choice(int random, uint32_t now_ms) {
  * one step at a time: ready -> handicap -> character -> empty, 1.3 s apart (each step has an animation;
  * a press 0.7 s after the last can be lost). One B too many backs the whole screen out to stage select,
  * so the bot must know its step, and it counts its own A presses: the one that joined (then it's at the
- * character step: 1 B), then pick, handicap, ready (3 B). Its A presses are 1.5 s apart at least (one
- * 1 s after joining was lost), and before backing out from further than the character step it makes
+ * character step: 1 B), then pick, handicap, ready (3 B). Its A presses are 1.5 s apart at least (see
+ * g_cs_agap; an A 1 s after joining was lost), its first B comes 1.3 s after its last A,
+ * and before backing out from further than the character step it makes
  * one more A (one too many does nothing once ready), so a lost one is made up for. */
 #define LEAVE_STEP_MS 1300
 static int g_leaving;                   /* bot ports backing out of their slots */
@@ -750,6 +776,18 @@ void bots_human_input(int port, PadState *in, uint32_t now_ms) {
     uint16_t buttons = in->buttons;
     uint16_t pressed = buttons & ~g_human_buttons[port];
     g_human_buttons[port] = buttons;
+    if (port == 0 && charsel_open() && getenv("SFA_BOTS_L_AT")) { /* (testing) L at these ms after the screen opens */
+        static uint32_t done_session, done_mask;
+        if (done_session != g_charsel_session) { done_session = g_charsel_session; done_mask = 0; }
+        int at[4] = {0}, n = sscanf(getenv("SFA_BOTS_L_AT"), "%d,%d,%d,%d", &at[0], &at[1], &at[2], &at[3]);
+        for (int i = 0; i < n; i++)
+            if (!(done_mask >> i & 1) && charsel_age_ms() >= (uint32_t)at[i]) {
+                done_mask |= 1u << i;
+                pressed |= 0x40;
+                printf("[bots] (test) L at %u ms\n", charsel_age_ms());
+                fflush(stdout);
+            }
+    }
     g_human_ms[port] = now_ms;
     int dir = (buttons & 0x2) || in->stick_x > 60 ? 1 : (buttons & 0x1) || in->stick_x < -60 ? -1 : 0;
     int new_dir = dir != g_prev_dir[port] ? dir : 0;
@@ -837,12 +875,14 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
                 fflush(stdout);
             }
             g_steps[port] = (int)(bots_rand() % 6);
+            if (getenv("SFA_BOTS_STEPS")) g_steps[port] = atoi(getenv("SFA_BOTS_STEPS")); /* (testing) */
             g_a_count[port] = 0;
             if (g_choice[port] == CHOICE_MANUAL && g_ctrl_bot != port) g_choice[port] = CHOICE_RANDOM;
         }
         if (g_leaving >> port & 1) { /* taken out: back out of the slot, one B a step, then gone */
             if (!g_a_count[port] && now_ms < g_join_ms[port]) { leave_done(port); return 0; } /* not in yet */
-            if (g_leave_b[port] < 0 && now_ms + 200 >= g_a_next[port] && now_ms >= g_a_until[port]) {
+            if (g_leave_b[port] < 0 && now_ms + (uint32_t)g_cs_agap >= g_a_next[port] + LEAVE_STEP_MS &&
+                now_ms >= g_a_until[port]) {
                 /* settled (1.3 s after its last A): joined only (1 step back) or ready (3, once it has
                  * made the extra A) */
                 if (g_a_count[port] == 1) g_leave_b[port] = 1;
@@ -862,14 +902,15 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
             /* not settled yet: carry on getting ready */
         }
         if (now_ms < g_join_ms[port]) return 1;
+        cs_times();
         uint32_t t = now_ms - g_join_ms[port];
         if (!g_a_count[port]) { /* join */
             g_a_count[port] = 1;
             g_a_until[port] = now_ms + 150;
-            g_a_next[port] = now_ms + 1500;
+            g_a_next[port] = now_ms + (uint32_t)g_cs_agap;
         }
         if (now_ms < g_a_until[port]) { out->buttons |= 0x100; return 1; }
-        if (t < 900) return 1;
+        if (t < (uint32_t)g_cs_join) return 1;
         int want_a = 0; /* pick, handicap, ready (an A once ready does nothing) */
         if (g_choice[port] != CHOICE_RANDOM) { /* the character a person is choosing for it */
             if (now_ms < g_press_until[port]) { /* a step left or right in progress */
@@ -878,25 +919,25 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
             } else if (g_moves[port] && now_ms >= g_move_next[port]) {
                 g_press_dir[port] = g_moves[port] > 0 ? 1 : -1;
                 g_moves[port] -= g_press_dir[port];
-                g_press_until[port] = now_ms + 150;
-                g_move_next[port] = now_ms + 300;
+                g_press_until[port] = now_ms + (uint32_t)(g_cs_step / 3);
+                g_move_next[port] = now_ms + (uint32_t)(g_cs_step * 2 / 3);
                 out->buttons |= g_press_dir[port] > 0 ? 0x2 : 0x1;
                 out->stick_x = (int8_t)(g_press_dir[port] * 100);
             } else if (g_choice[port] == CHOICE_PICKED && !g_moves[port] && now_ms >= g_move_next[port] &&
                        now_ms - g_picked_ms[port] >= 300)
                 want_a = 1;
         } else {
-            uint32_t steps_end = 900 + (uint32_t)g_steps[port] * 450;
+            uint32_t steps_end = (uint32_t)g_cs_join + (uint32_t)g_steps[port] * (uint32_t)g_cs_step;
             if (t < steps_end) {                                   /* next character */
-                if ((t - 900) % 450 < 150) { out->buttons |= 0x2; out->stick_x = 100; }
+                if ((t - (uint32_t)g_cs_join) % (uint32_t)g_cs_step < (uint32_t)g_cs_step / 3) { out->buttons |= 0x2; out->stick_x = 100; }
             } else if (t >= steps_end + 300)
                 want_a = 1;
         }
-        /* A presses 1.5 s apart at least: one sooner after the last step can be lost */
+        /* A presses g_cs_agap apart at least */
         if (want_a && now_ms >= g_a_next[port]) {
             g_a_count[port]++;
             g_a_until[port] = now_ms + 120;
-            g_a_next[port] = now_ms + 1500;
+            g_a_next[port] = now_ms + (uint32_t)g_cs_agap;
             out->buttons |= 0x100;
         }
         return 1;
@@ -906,6 +947,7 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
     BotMind *m = &g_mind[port];
     memset(out, 0, sizeof *out);
     out->connected = 1;
+    if (getenv("SFA_BOTS_IDLE")) return 1; /* (testing) in a match, bots press nothing */
     if (!pose(port, &me)) { /* no player object: defeated, waiting to come back -> press A */
         if (m->alive) { /* it just died: if it was falling, remember where it went over the edge */
             m->alive = 0;

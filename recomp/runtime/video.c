@@ -323,6 +323,12 @@ static void get_pad(int port, PadState *out) {
         return;
     }
     out->connected = 1;
+    { /* SFA_P1_TURN=<x> (testing): in a VS match player 1 turns on the spot, stick x = x */
+        static int turn = -1000;
+        if (turn == -1000) turn = getenv("SFA_P1_TURN") ? atoi(getenv("SFA_P1_TURN")) : 0;
+        extern uint32_t g_game_state;
+        if (turn && g_game_state == 22) { memset(out, 0, sizeof *out); out->connected = 1; out->stick_x = (int8_t)turn; return; }
+    }
     if (g_pad_lock) {
         SDL_LockMutex(g_pad_lock);
         PadState a = g_kbd, b = g_ctl[0];
@@ -1254,7 +1260,16 @@ static void render(GxFrame *f) {
         glReadPixels(SX(sx), gy0, SX(sx + sw) - SX(sx), sh * g_rs, GL_RGBA, GL_UNSIGNED_BYTE, pix);
         char path[256];
         snprintf(path, sizeof path, "build/GF7E01/frames/frame_%05u.bmp", f->number);
-        if (n++ % 15 == 0) write_bmp(path, pix, SX(sx + sw) - SX(sx), sh * g_rs); /* every 15th frame */
+        static int every = 0; /* SFA_DUMP_EVERY=<n> (testing): every n-th frame instead */
+        if (!every) every = getenv("SFA_DUMP_EVERY") ? atoi(getenv("SFA_DUMP_EVERY")) : 15;
+        if (every < 1) every = 1;
+        extern uint32_t g_game_state;
+        static int dumped;
+        static int in22, skip = -1; /* SFA_DUMP_SKIP=<n>: not the first n frames of the match */
+        if (skip < 0) skip = getenv("SFA_DUMP_SKIP") ? atoi(getenv("SFA_DUMP_SKIP")) : 0;
+        if (g_game_state == 22) in22++;
+        if (getenv("SFA_DUMP_EVERY") && (g_game_state != 22 || dumped >= 400 || in22 < skip)) { /* (then only 400, in a VS match) */ }
+        else if (n++ % every == 0 && ++dumped) write_bmp(path, pix, SX(sx + sw) - SX(sx), sh * g_rs); /* every 15th frame */
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     SDL_GL_SwapWindow(g_window);
