@@ -1025,14 +1025,22 @@ void rt_hook_80159B4C(Ctx *c) {
  * against (+0x94..+0xA0, used by many draw functions). A view over the whole screen is shown 4/3 as wide
  * in widescreen, so here it gets the field of view that really covers (tan * 4/3) and height / width
  * * 3/4: the vertical view, and so the picture, stay the same, the projection is already wide (gx.c
- * then leaves it alone), and objects at the sides are no longer culled as off screen. Narrower views
- * (split screen columns) keep theirs. SFA_WIDE_CAMERA=0 (testing): the game's own 4:3 camera. */
+ * then leaves it alone), and objects at the sides are no longer culled as off screen. In a VS match
+ * (state 22) the split screen's views are shown 4/3 as wide too, so they're widened the same way (2
+ * players: 640 x 222 each, 3-4: 318 x 222); the bots' hidden views (64 wide, see bots.c) and narrower
+ * views elsewhere keep theirs. SFA_WIDE_CAMERA=0 (testing): the game's own 4:3 camera. */
+static int wide_view(uint32_t cam) {
+    if (!ppc_is_ram(cam)) return 0;
+    float w = u2f(rd32(cam + 0x18));
+    return w >= 632.0f || (g_game_state == 22 && w >= 300.0f);
+}
+
 void rt_hook_8015F068(Ctx *c) {
     static int on = -1;
     if (on < 0) on = !getenv("SFA_WIDE_CAMERA") || atoi(getenv("SFA_WIDE_CAMERA")) != 0;
     if (!g_widescreen || !on || c->lr != 0x80018408u) return;
     uint32_t cam = c->r[29];
-    if (!ppc_is_ram(cam) || u2f(rd32(cam + 0x18)) < 632.0f) return;
+    if (!wide_view(cam)) return;
     int fov = (int16_t)rd16(cam + 0x14);
     if (fov <= 1 || fov >= 0x7FFF) return;
     const double unit = 3.14159265358979323846 / 32768.0; /* radians per binary-angle step */
@@ -1047,7 +1055,8 @@ void rt_hook_8015F068(Ctx *c) {
 /* Widescreen projection (see hle_overrides.txt, fn_801803D0 and fn_80180598). The graphics library's 3D
  * projection gets the horizontal field of view (r3, a binary angle) and the height's share (f1: the matrix's
  * y scale is the x scale times f1). For the gameplay camera (fn_8003D9D4) and the cutscene camera
- * (fn_800ACF04, which also uses the lens-shifted variant fn_80180598), when they fill the screen, the angle is
+ * (fn_800ACF04, which also uses the lens-shifted variant fn_80180598), when they fill the screen (or are a VS
+ * view, see wide_view), the angle is
  * widened so the view covers the 16:9 picture and f1 grows by 4/3 so the vertical view stays the same. The game
  * then draws and culls for the whole picture (gx.c no longer stretches it). */
 static void widen_projection(Ctx *c) {
@@ -1055,7 +1064,7 @@ static void widen_projection(Ctx *c) {
     if (on < 0) on = !getenv("SFA_WIDE_CAMERA") || atoi(getenv("SFA_WIDE_CAMERA")) != 0;
     if (!g_widescreen || !on) return;
     uint32_t cam = rd32(0x80385190u);
-    if (!ppc_is_ram(cam) || u2f(rd32(cam + 0x18)) < 632.0f) return;
+    if (!wide_view(cam)) return;
     int fov = (int)(int32_t)c->r[3];
     if (fov <= 1 || fov >= 0x7FFF) return;
     const double unit = 3.14159265358979323846 / 32768.0;

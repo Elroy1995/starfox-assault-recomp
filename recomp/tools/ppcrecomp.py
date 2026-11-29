@@ -658,6 +658,8 @@ class FuncGen:
         out.append(f"    {'RT_ENTER_SDK' if sdk else 'RT_ENTER'}(c, {hx(fn_addr)});")
         if entry is None and fn_addr in ENTRY_HOOKS:
             out.append(f"    rt_hook_{fn_addr:08X}(c);")
+        if entry is None and fn_addr in SKIP_HOOKS:
+            out.append(f"    if (rt_skip_{fn_addr:08X}(c)) return; /* skip hook: the function does nothing this call */")
         if entry is not None:
             self.labels.add(entry)
             out.append(f"    goto L_{entry:08X};")
@@ -723,19 +725,24 @@ def is_stub(addr):
 
 def load_hle_list():
     """Names in hle_overrides.txt: plain lines are HLE replacements; `entry NAME` lines are entry
-    hooks (the recompiled function calls rt_hook_XXXXXXXX(c) before its body). Returns both sets."""
-    names, hooks = set(), set()
+    hooks (the recompiled function calls rt_hook_XXXXXXXX(c) before its body); `skip NAME` lines are
+    skip hooks (int rt_skip_XXXXXXXX(c) before its body: nonzero returns at once, as if the function
+    had done nothing). Returns all three sets."""
+    names, hooks, skips = set(), set(), set()
     if os.path.exists(HLE_LIST):
         for line in open(HLE_LIST, encoding="utf-8"):
             line = line.split("#")[0].strip()
             if line.startswith("entry "):
                 hooks.add(line[6:].strip())
+            elif line.startswith("skip "):
+                skips.add(line[5:].strip())
             elif line:
                 names.add(line)
-    return names, hooks
+    return names, hooks, skips
 
 
 ENTRY_HOOKS = set()  # addresses of functions with an entry hook
+SKIP_HOOKS = set()   # addresses of functions with a skip hook
 
 
 def c_string(s):
@@ -873,14 +880,15 @@ def main():
 
     # REL modules: one context each, all sharing the set of known function entry points
     mods = load_rels()
-    overrides, hook_names = load_hle_list()
+    overrides, hook_names, skip_names = load_hle_list()
     by_name = {n: a for a, _, n, _ in funcs}
     for m in mods:  # module functions too, named "module:name"
         by_name.update({n: a for a, _, n, _ in m.funcs})
-    missing = hook_names - set(by_name)
+    missing = (hook_names | skip_names) - set(by_name)
     if missing:
         sys.exit(f"hle_overrides.txt hooks unknown functions: {sorted(missing)}")
     ENTRY_HOOKS.update(by_name[n] for n in hook_names)
+    SKIP_HOOKS.update(by_name[n] for n in skip_names)
     mctx = {m.name: Context(RelImage(m), m.funcs, [], None, m.relocs, m.data_relocs, m) for m in mods}
     import bisect
     keys = [a for a, _, _, _ in funcs]
@@ -925,6 +933,8 @@ def main():
                  f"#define RT_DOL_SIZE {len(dol_bytes)}u\n#define RT_DOL_CRC32 0x{zlib.crc32(dol_bytes):08X}u\n\n")
         for a in sorted(ENTRY_HOOKS):
             fh.write(f"void rt_hook_{a:08X}(Ctx *c); /* entry hook (hle_overrides.txt) */\n")
+        for a in sorted(SKIP_HOOKS):
+            fh.write(f"int rt_skip_{a:08X}(Ctx *c); /* skip hook (hle_overrides.txt) */\n")
         for a, n in all_entries:
             fh.write(f"void f_{a:08X}(Ctx *c); /* {n} */\n")
         fh.write(f"\n#define GUEST_ENTRY 0x{entry:08X}u\n")

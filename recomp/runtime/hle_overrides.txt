@@ -85,11 +85,13 @@ entry PSVECNormalize
 entry fn_8003AEB0
 # fn_8007FE88(player): the per-player update (VS included); bots.c records each player object by port.
 entry fn_8007FE88
-# The VS vehicles' updates (r3 = the vehicle): the Arwing's, and two others'; bots.c keeps track of them, so
-# bots can find a free Arwing, fly one, and see where a player aboard one really is.
+# The vehicles' updates (r3 = the vehicle): the Arwing's, two used outside VS, and the VS Landmaster's
+# (fn_8002D590); bots.c keeps track of them, so bots can find a free Arwing or Landmaster, fly or drive it,
+# and see where a player aboard one really is.
 entry fn_8004AE38
 entry fn_800514B8
 entry fn_80055A4C
+entry fn_8002D590
 # fn_8003ED3C(camera object): a VS view's update; bots.c lays the views out when one person plays against
 # bots (their view over the whole screen, the bots' cameras still updated off screen).
 entry fn_8003ED3C
@@ -123,3 +125,8 @@ entry fn_8015F068
 entry fn_801803D0
 # fn_80180598: the same with a lens shift, for some cutscene shots; widened the same way.
 entry fn_80180598
+# fn_8003CA20(passes): draws a VS view. One person against bots, the bots' views aren't shown: bots.c
+# draws only their players and vehicles (which places the models their shots start from) and skips the rest.
+# A `skip` line is a skip hook: int rt_skip_XXXXXXXX(c) runs first, and nonzero makes the function return
+# at once (ppcrecomp.py).
+skip fn_8003CA20
