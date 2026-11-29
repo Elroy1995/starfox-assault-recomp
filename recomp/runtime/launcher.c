@@ -1022,7 +1022,7 @@ static void draw_pads(SDL_Renderer *r, float fade) {
     text(r, "Bots: Z on the character screen,", x, y + 22, 12, alpha(C_FAINT, fade));
     text(r, "then left/right and A to choose", x, y + 38, 12, alpha(C_FAINT, fade));
     text(r, "its character (Z again: random).", x, y + 54, 12, alpha(C_FAINT, fade));
-    text(r, "Backing out removes them.", x, y + 70, 12, alpha(C_FAINT, fade));
+    text(r, "L takes the last one out again.", x, y + 70, 12, alpha(C_FAINT, fade));
 }
 
 int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, size_t disc_n) {

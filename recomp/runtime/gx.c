@@ -496,11 +496,12 @@ static void current_state(GxState *s) {
     uint32_t tl = bp[0x20], br = bp[0x21];
     int x0 = (int)((tl >> 12) & 0x7FF) - 342, y0 = (int)(tl & 0x7FF) - 342;
     int x1 = (int)((br >> 12) & 0x7FF) - 342, y1 = (int)(br & 0x7FF) - 342;
+    if (x1 < x0 || y1 < y0) { x0 = y0 = 0; x1 = EFB_WIDTH - 1; y1 = EFB_HEIGHT - 1; } /* malformed: all */
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > EFB_WIDTH - 1) x1 = EFB_WIDTH - 1;
     if (y1 > EFB_HEIGHT - 1) y1 = EFB_HEIGHT - 1;
-    if (x1 < x0 || y1 < y0) { x0 = y0 = 0; x1 = EFB_WIDTH - 1; y1 = EFB_HEIGHT - 1; }
+    if (x1 < x0 || y1 < y0) { x0 = y0 = 1; x1 = y1 = 0; } /* wholly outside the EFB: nothing is drawn */
     s->scissor[0] = (uint16_t)x0; s->scissor[1] = (uint16_t)y0; s->scissor[2] = (uint16_t)x1; s->scissor[3] = (uint16_t)y1;
 }
 

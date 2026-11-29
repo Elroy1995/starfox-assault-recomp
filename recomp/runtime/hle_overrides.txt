@@ -85,6 +85,14 @@ entry PSVECNormalize
 entry fn_8003AEB0
 # fn_8007FE88(player): the per-player update (VS included); bots.c records each player object by port.
 entry fn_8007FE88
+# The VS vehicles' updates (r3 = the vehicle): the Arwing's, and two others'; bots.c keeps track of them, so
+# bots can find a free Arwing, fly one, and see where a player aboard one really is.
+entry fn_8004AE38
+entry fn_800514B8
+entry fn_80055A4C
+# fn_8003ED3C(camera object): a VS view's update; bots.c lays the views out when one person plays against
+# bots (their view over the whole screen, the bots' cameras still updated off screen).
+entry fn_8003ED3C
 # m2:fn_6_2BE4: the VS character-select screen's per-frame update (menus module m2); bots.c notes when
 # it runs, so bots press buttons in menus only there (to join and ready up).
 entry m2:fn_6_2BE4

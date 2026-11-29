@@ -8,11 +8,18 @@
  *   - the player object is the first argument of fn_8007FE88, called once per player per frame
  *     (the entry hook below records it); its controller port is the byte at +0x1FA
  *   - +0x60: facing direction (unit x, y, z); +0x70: position (x, y, z), y up
+ *   - +0xDE: health (16 bits; 480 when full, a blaster hit takes 60)
+ *   - +0xF0: the vehicle it's aboard (see "vehicles" below)
  * Controls on foot: the stick's x turns (right = counter-clockwise seen from above, i.e. from +x
- * towards +z), its y walks forward/back along the facing; A fires.
+ * towards +z), its y walks forward/back along the facing; A fires, B jumps, Z gets into a vehicle.
+ * A player on foot aims with their own camera, so every player's camera has to keep updating (see
+ * solo_view: one person against bots sees only their own view).
  *
  * Bots find their way with a map they learn as the match goes (see "the map, learned from where
- * players walk" below). SFA_BOTS=<ports> (e.g. "234") makes those ports bots during VS matches.
+ * players walk" below), and half of them go for a free Arwing when nobody is near (see fly()).
+ * SFA_BOTS=<ports> (e.g. "234") makes those ports bots during VS matches; for testing,
+ * SFA_BOTS_FLY=1 sends every bot for an Arwing, SFA_BOTS_NO_VEHICLES=1 none, and SFA_BOTS_DEBUG=1 logs
+ * what each bot is doing, the scores and all damage taken.
  */
 #include <math.h>
 #include <stdio.h>
@@ -28,6 +35,7 @@ extern uint32_t g_game_state; /* hle.c: 22 = a VS match */
 static uint32_t g_obj[NPLAYERS];   /* the player objects of the match in progress, by port */
 static uint32_t g_obj_frame[NPLAYERS];
 static uint32_t g_frame;            /* counts calls of the frame hook below */
+static uint32_t g_damage;           /* (debug) health lost by all players */
 
 static float rdf(uint32_t a) {
     uint32_t w = rd32(a);
@@ -148,10 +156,12 @@ static void nav_note(int p, float x, float y, float z) {
 }
 
 /* breadth-first search from a to b; returns the node to head for next (a few steps along the path,
- * for smoother walking), or -1 when b can't be reached over known links */
-static int nav_next(int a, int b) {
+ * for smoother walking), or -1 when b can't be reached over known links. *len (if given) gets the
+ * path's length, from cell to cell. */
+static int nav_route(int a, int b, float *len_out) {
     static int16_t prev[NAV_MAX];
     static uint16_t queue[NAV_MAX];
+    if (len_out) *len_out = 0.0f;
     if (a < 0 || b < 0) return -1;
     if (a == b) return b;
     for (int i = 0; i < g_nnav; i++) prev[i] = -1;
@@ -170,23 +180,79 @@ static int nav_next(int a, int b) {
     }
     if (prev[b] < 0) return -1;
     int path[NAV_MAX], len = 0;
-    for (int n = b; n != a; n = prev[n]) path[len++] = n;
+    float total = 0.0f;
+    for (int n = b; n != a; n = prev[n]) {
+        path[len++] = n;
+        const NavNode *p = &g_nav[prev[n]], *q = &g_nav[n];
+        total += sqrtf((p->x - q->x) * (p->x - q->x) + (p->y - q->y) * (p->y - q->y) + (p->z - q->z) * (p->z - q->z));
+    }
+    if (len_out) *len_out = total;
     return path[len - 1 - (len > 2 ? 1 : 0)]; /* the second step when there is one */
 }
+static int nav_next(int a, int b) { return nav_route(a, b, NULL); }
 
 /* m2:fn_6_2BE4: the VS character-select screen's update, once a frame while it's open. */
-static uint64_t g_charsel_tb;
+static uint64_t g_charsel_tb, g_charsel_open_tb;
 static uint32_t g_charsel_session; /* counts openings of the screen */
 void rt_hook_90C02BE4(Ctx *c) {
     (void)c;
     uint64_t t = rt_timebase();
     if (!g_charsel_tb || t - g_charsel_tb > 40500000ull) { /* opened (closed for over a second before) */
         g_charsel_session++;
+        g_charsel_open_tb = t;
     }
     g_charsel_tb = t;
 }
 
 static int charsel_open(void) { return g_charsel_tb && rt_timebase() - g_charsel_tb < 40500000ull / 5; }
+/* ms since the screen opened (the timebase runs at 40.5 MHz) */
+static uint32_t charsel_age_ms(void) { return (uint32_t)((rt_timebase() - g_charsel_open_tb) / 40500ull); }
+
+/* One person against bots: their view over the whole screen. The VS views are drawn by the camera
+ * objects' update, fn_8003ED3C (one per player, its port at +0x114): normally each gets its part of the
+ * split screen (from the layout at 0x802A2B60 +0x153/+0x155), but while the word at 0x80385D38 is n
+ * (not 0) only player n's camera is drawn, over the whole screen, and the HUD is laid out for one view
+ * (0x80385D3C, the number of views, follows it). The game itself only clears it (when a match is set
+ * up, fn_8003E968). So in a VS match where every player but one is a bot, it's set to that person's
+ * port + 1, every frame, and the views are laid out by the hook below. SFA_VS_SPLIT=1 keeps the split
+ * screen; netplay does too (the game must run the same on every machine). */
+extern int g_netplay;
+static uint32_t g_match_ports; /* ports with a player in the match in progress */
+static int g_solo;              /* solo_view has set 0x80385D38 */
+static int bot_mask(void);
+static void solo_view(void) {
+    static int split = -1;
+    if (split < 0) split = getenv("SFA_VS_SPLIT") && atoi(getenv("SFA_VS_SPLIT")) != 0;
+    if (split || g_netplay) return;
+    uint32_t people = g_match_ports & ~(uint32_t)bot_mask();
+    if (!people || (people & (people - 1))) return; /* none, or more than one */
+    int who = 0;
+    while (!(people >> who & 1)) who++;
+    wr32(0x80385D38u, (uint32_t)who + 1);
+    g_solo = 1;
+}
+
+/* fn_8003ED3C(camera object): a VS view's update. With 0x80385D38 set, the game updates only the shown
+ * player's camera, but a player on foot aims with their camera, so the others' would stop aiming (their
+ * shots go wherever the camera last looked). So the layout is set here instead: the view's layout is
+ * worked out only when its +0x24C differs from 0x80385D38 (then kept), giving the target rectangle
+ * +0x250 x, +0x254 y, +0x258 width, +0x25C height, +0x260 a zoom (1 for the whole screen, 0.85 for a
+ * part) and +0x264 "draw this view"; +0x6C..+0x78 is the rectangle in use, moving towards the target.
+ * The person's view gets the whole screen; every other player's is still updated, into a small
+ * rectangle past the picture's right and bottom edges (a negative position is taken as 0), where
+ * nothing it draws can be seen. Cameras past the 4 players' are left to the game. */
+void rt_hook_8003ED3C(Ctx *c) {
+    uint32_t cam = c->r[3], solo = rd32(0x80385D38u);
+    if (!g_solo || !solo || solo > NPLAYERS || !ppc_is_ram(cam)) return;
+    uint32_t idx = rd32(cam + 0x114);
+    if (idx >= NPLAYERS) return;
+    float r[5] = {0.0f, 0.0f, 640.0f, 448.0f, 1.0f}; /* the person's: the whole screen */
+    if (idx != solo - 1) { r[0] = 1000.0f; r[1] = 1000.0f; r[2] = 64.0f; r[3] = 44.0f; r[4] = 0.85f; }
+    wr32(cam + 0x24C, solo);
+    for (int k = 0; k < 5; k++) wr32(cam + 0x250 + 4 * (uint32_t)k, f2u(r[k]));
+    wr32(cam + 0x264, 1);
+    if (idx != solo - 1) for (int k = 0; k < 4; k++) wr32(cam + 0x6C + 4 * (uint32_t)k, f2u(r[k]));
+}
 
 /* fn_8007FE88(player): the per-player update in VS (and elsewhere). */
 void rt_hook_8007FE88(Ctx *c) {
@@ -199,14 +265,23 @@ void rt_hook_8007FE88(Ctx *c) {
         static uint32_t next_report; /* with SFA_BOTS: the score table (0x802A2E63, one byte per port) */
         if (getenv("SFA_BOTS_DEBUG") && g_frame >= next_report) {
             next_report = g_frame + 300;
-            printf("[bots] frame %u: scores %u %u %u %u; map %d cells, %d drops\n", g_frame, rd8(0x802A2E63u),
-                   rd8(0x802A2E64u), rd8(0x802A2E65u), rd8(0x802A2E66u), g_nnav, g_nhaz);
+            printf("[bots] frame %u: scores %u %u %u %u; damage %u; map %d cells, %d drops\n", g_frame, rd8(0x802A2E63u),
+                   rd8(0x802A2E64u), rd8(0x802A2E65u), rd8(0x802A2E66u), g_damage, g_nnav, g_nhaz);
             fflush(stdout);
         }
     }
+    { /* (debug) all damage taken, from the players' health */
+        static int16_t last_hp[NPLAYERS]; static uint32_t last_obj[NPLAYERS];
+        int16_t hp = (int16_t)rd16(obj + 0xDE);
+        if (obj == last_obj[port] && hp < last_hp[port]) g_damage += (uint32_t)(last_hp[port] - hp);
+        last_hp[port] = hp; last_obj[port] = obj;
+    }
     g_obj[port] = obj;
     g_obj_frame[port] = g_frame;
+    if (g_game_state == 22) g_match_ports |= 1u << port;
+    else g_match_ports = 0;
     if (g_game_state != 22) return;
+    if (port == 0) solo_view();
     int stage = rd8(0x802A2B60u + 0x13C);
     if (stage != g_nav_stage) { g_nav_stage = stage; nav_reset(); } /* a new map: learn it from scratch */
     if ((g_frame + (uint32_t)port) % 6 == 0) { /* every 200 ms at 30 fps */
@@ -216,17 +291,89 @@ void rt_hook_8007FE88(Ctx *c) {
 }
 
 
-typedef struct { float x, y, z, fx, fz; } Pose;
+/* ---- vehicles --------------------------------------------------------------------------------------
+ * The vehicles in VS are objects of their own, found by their per-frame updates (entry hooks below):
+ * the Arwing's (fn_8004AE38; it is built by fn_8004A790) and two others' (fn_800514B8 and fn_80055A4C,
+ * built by fn_80050F24 and fn_800554C8). Like the players they keep a 3x4 matrix at +0x40 (rows: left,
+ * up, forward) and their position at +0x70. A player aboard one keeps its own object, frozen where it
+ * got in, with the vehicle's address at +0xF0. Z next to a vehicle (the game shows "PRESS Z") gets in.
+ * The Arwing, measured: the stick's x turns as on foot and its y pitches (up = nose down; the pitch stops
+ * near 40 degrees and levels out when let go), A fires, X slows down and lands; it cruises at about 37
+ * units a second. */
+enum { VEH_ARWING = 0, VEH_OTHER1, VEH_OTHER2 };
+#define VEH_MAX 32
+typedef struct { uint32_t obj, frame; int kind; } Vehicle;
+static Vehicle g_veh[VEH_MAX];
+static int g_nveh;
+
+static void veh_note(uint32_t obj, int kind) {
+    if (!ppc_is_ram(obj)) return;
+    int i, stale = -1;
+    for (i = 0; i < g_nveh && g_veh[i].obj != obj; i++)
+        if (g_frame - g_veh[i].frame > 300) stale = i;
+    if (i == g_nveh) { /* a new one (or one rebuilt at the same address) */
+        if (g_nveh < VEH_MAX) g_nveh++;
+        else if (stale >= 0) i = stale;
+        else return;
+        g_veh[i].obj = obj;
+    }
+    g_veh[i].kind = kind;
+    g_veh[i].frame = g_frame;
+}
+void rt_hook_8004AE38(Ctx *c) { veh_note(c->r[3], VEH_ARWING); }
+void rt_hook_800514B8(Ctx *c) { veh_note(c->r[3], VEH_OTHER1); }
+void rt_hook_80055A4C(Ctx *c) { veh_note(c->r[3], VEH_OTHER2); }
+
+/* the vehicle at obj, if it's still running: its kind, else -1 */
+static int veh_kind(uint32_t obj) {
+    if (!obj) return -1;
+    for (int i = 0; i < g_nveh; i++)
+        if (g_veh[i].obj == obj && g_frame - g_veh[i].frame <= 30) return g_veh[i].kind;
+    return -1;
+}
+
+/* where a player is and which way it points: its own body, or the vehicle it's aboard */
+typedef struct { float x, y, z, fx, fy, fz; uint32_t veh; int kind; } Pose;
 
 static int pose(int port, Pose *p) {
     uint32_t o = g_obj[port];
     if (!o || g_frame - g_obj_frame[port] > 30) return 0; /* not updated lately: gone */
-    p->x = rdf(o + 0x70);
-    p->y = rdf(o + 0x74);
-    p->z = rdf(o + 0x78);
-    p->fx = rdf(o + 0x60);
-    p->fz = rdf(o + 0x68);
-    return isfinite(p->x) && isfinite(p->z) && isfinite(p->fx) && isfinite(p->fz);
+    uint32_t v = rd32(o + 0xF0);
+    int kind = ppc_is_ram(v) ? veh_kind(v) : -1;
+    uint32_t b = kind >= 0 ? v : o;
+    p->veh = kind >= 0 ? v : 0;
+    p->kind = kind;
+    p->x = rdf(b + 0x70);
+    p->y = rdf(b + 0x74);
+    p->z = rdf(b + 0x78);
+    p->fx = rdf(b + 0x60);
+    p->fy = rdf(b + 0x64);
+    p->fz = rdf(b + 0x68);
+    return isfinite(p->x) && isfinite(p->y) && isfinite(p->z) && isfinite(p->fx) && isfinite(p->fy) &&
+           isfinite(p->fz);
+}
+
+/* a player's health (on foot), or -1 */
+static int other_hp(int port) {
+    uint32_t o = g_obj[port];
+    if (!o || g_frame - g_obj_frame[port] > 30 || veh_kind(rd32(o + 0xF0)) >= 0) return -1;
+    return (int16_t)rd16(o + 0xDE);
+}
+
+/* someone is aboard the vehicle at v */
+static int veh_taken(uint32_t v) {
+    for (int p = 0; p < NPLAYERS; p++) {
+        uint32_t o = g_obj[p];
+        if (o && g_frame - g_obj_frame[p] <= 30 && rd32(o + 0xF0) == v) return 1;
+    }
+    return 0;
+}
+
+/* the lowest ground any player has stood on in this map (from the learned map) */
+static float floor_y(void) {
+    float lo = 1e30f;
+    for (int i = 0; i < g_nnav; i++) if (g_nav[i].y < lo) lo = g_nav[i].y;
+    return lo < 1e29f ? lo : 0.0f;
 }
 
 typedef struct {
@@ -239,6 +386,16 @@ typedef struct {
     int alive;
     float wander_x, wander_z;
     uint32_t rng;
+    int flier;                       /* goes for an Arwing when one is free nearby */
+    uint32_t veh_goal, veh_goal_since, veh_skip; /* the Arwing it's walking to, since when; one it gave up on */
+    uint32_t charge_since;           /* flying: holding A for a charged shot since */
+    uint32_t fly_check, climb_until; /* flying: last progress check; climbing away from an obstacle until */
+    uint32_t extend_until;           /* flying: straight on, away from a target too close to turn onto */
+    uint32_t veh_pause_until;        /* no Arwings until then (couldn't get to one) */
+    float fly_last[3];
+    uint32_t unstick_until, turn_since; float turn_fx, turn_fz; /* stuck: backing off and jumping until */
+    uint32_t fire_since, last_fire; int fire_target, fire_hp; /* shooting at fire_target since, its health then */
+    uint32_t chase_since; int chase_target; float chase_dist; /* flying: chasing chase_target, nearest so far */
 } BotMind;
 
 static uint32_t next_rand(BotMind *m) {
@@ -247,13 +404,91 @@ static uint32_t next_rand(BotMind *m) {
 }
 static BotMind g_mind[NPLAYERS];
 
+/* On foot: A fires the blaster, a shot a press (8 hits take a player's 480 health). Facing the target
+ * within 12 degrees and in range, a bot fires as fast as presses go (every 200 ms). (Holding A for the
+ * charged shot was tried: it hit less.) */
+static void foot_fire(float deg, float dist, float dy, PadState *out, uint32_t now_ms) {
+    if (deg < 12 && dist < 170 && fabsf(dy) < 25 && now_ms % 200 < 100) out->buttons |= 0x100;
+}
+
+/* Flying an Arwing towards (tx, ty, tz). It turns with the stick's x and pitches with its y (up = nose
+ * down) towards a height: well above the map's lowest ground while the target is far (over the
+ * buildings), just above the target when close, and never below the ground + 8. Hardly moving for half
+ * a second means it flew into something: it climbs and turns for a second and a half. Lined up (within
+ * about 7 degrees across and 11 up/down) and in range it fires as fast as presses go; roughly ahead it
+ * holds A for a charged shot instead and lets go after a second. */
+static int fly(int port, const Pose *me, float tx, float ty, float tz, PadState *out, uint32_t now_ms) {
+    BotMind *m = &g_mind[port];
+    float dx = tx - me->x, dy = ty - me->y, dz = tz - me->z;
+    float horiz = sqrtf(dx * dx + dz * dz), dist = sqrtf(horiz * horiz + dy * dy);
+    float flen = sqrtf(me->fx * me->fx + me->fz * me->fz);
+    float yaw = 0.0f;
+    if (flen > 1e-3f && horiz > 1e-3f)
+        yaw = atan2f((me->fx * dz - me->fz * dx) / (flen * horiz), (me->fx * dx + me->fz * dz) / (flen * horiz));
+    float ground = floor_y();
+    if (now_ms - m->fly_check >= 500) {
+        float mx = me->x - m->fly_last[0], my = me->y - m->fly_last[1], mz = me->z - m->fly_last[2];
+        if (m->fly_check && now_ms - m->fly_check < 1000 && mx * mx + my * my + mz * mz < 4.0f * 4.0f)
+            m->climb_until = now_ms + 1500;
+        m->fly_last[0] = me->x; m->fly_last[1] = me->y; m->fly_last[2] = me->z;
+        m->fly_check = now_ms;
+    }
+    float want = ty + 3.0f;
+    if (horiz > 90.0f) want = (ty > ground ? ty : ground) + 25.0f;
+    if (want < ground + 8.0f) want = ground + 8.0f;
+    float want_pitch = atan2f(want - me->y, horiz > 25.0f ? horiz : 25.0f);
+    if (want_pitch > 0.6f) want_pitch = 0.6f;
+    if (want_pitch < -0.6f) want_pitch = -0.6f;
+    float fy = me->fy < -1.0f ? -1.0f : me->fy > 1.0f ? 1.0f : me->fy;
+    float pitch = asinf(fy);
+    int sy = (int)(-(want_pitch - pitch) * 220.0f);
+    int sx = (int)(yaw * 160.0f);
+    /* a target close by and off to the side can't be turned onto (the turn is wider): fly on, away from
+     * it, and come back round from further out */
+    if (horiz < 45.0f && fabsf(yaw) > 1.0f && now_ms >= m->extend_until + 1500) m->extend_until = now_ms + 3000;
+    if (now_ms < m->extend_until) {
+        if (horiz > 100.0f) m->extend_until = 0;
+        else sx = 0;
+    }
+    if (now_ms < m->climb_until) { sy = -100; sx = 100; }
+    out->stick_x = (int8_t)(sx > 100 ? 100 : sx < -100 ? -100 : sx);
+    out->stick_y = (int8_t)(sy > 100 ? 100 : sy < -100 ? -100 : sy);
+    float aim_pitch = atan2f(dy, horiz > 1.0f ? horiz : 1.0f);
+    int lined_up = fabsf(yaw) < 0.12f && fabsf(aim_pitch - pitch) < 0.2f;
+    if (dist < 220.0f && lined_up) {
+        m->charge_since = 0;
+        if (now_ms % 160 < 80) out->buttons |= 0x100;
+    } else if (dist < 260.0f && fabsf(yaw) < 0.5f) {
+        if (!m->charge_since) m->charge_since = now_ms;
+        if (now_ms - m->charge_since < 1000) out->buttons |= 0x100;
+        else if (now_ms - m->charge_since > 1250) m->charge_since = 0;
+    } else {
+        m->charge_since = 0;
+    }
+    static int debug = -1;
+    if (debug < 0) debug = getenv("SFA_BOTS_DEBUG") != NULL;
+    static uint32_t last_dbg[NPLAYERS];
+    if (debug && now_ms - last_dbg[port] >= 2500) {
+        last_dbg[port] = now_ms;
+        printf("[bot %d] flying at (%.0f, %.0f, %.0f) -> (%.0f, %.0f, %.0f) %.0f away, yaw %.0f, pitch %.0f (want %.0f)%s, "
+               "stick %d,%d%s\n", port + 1, me->x, me->y, me->z, tx, ty, tz, dist, yaw * 57.3f, pitch * 57.3f,
+               want_pitch * 57.3f, now_ms < m->climb_until ? " climbing" : "", out->stick_x, out->stick_y,
+               out->buttons & 0x100 ? " firing" : "");
+        fflush(stdout);
+    }
+    return 1;
+}
+
+
 /* Which ports are bots. On the character-select screen, Z on any controller (or the keyboard) puts a
  * bot in the next free slot: a port with no controller that isn't a bot yet. A bot joins, takes the
  * character the person who added it chooses (or a random one; see "Choosing a bot's character" below)
- * and gets ready. Bots stay for the next matches;
- * backing out of the character screen (to stage select) takes them all out, so the next visit starts
- * with only the bots added then. Bots never press B (on some slot states B backs the whole screen out)
- * and, after picking, only A (the stick would change the handicap). SFA_BOTS=<ports> (testing, e.g. "234") starts with those ports as bots. */
+ * and gets ready. A bot added once the screen is up joins at once (only one there as it opens waits for
+ * the fade-in). L takes the last one added out again (see "Taking a bot out" below). Bots stay for the
+ * next matches; backing out of the character screen (to stage select) takes them all out, so the next
+ * visit starts with only the bots added then. After picking, a bot presses only A (the stick would
+ * change the handicap), and B only to leave. SFA_BOTS=<ports> (testing, e.g. "234") starts with those
+ * ports as bots. */
 static int g_bots = -1;                 /* bitmask of bot ports */
 static uint32_t g_rand = 0x2545F491u;
 
@@ -291,6 +526,33 @@ static void end_choice(int random, uint32_t now_ms) {
     printf("[bots] player %d's character: %s\n", b + 1, random ? "random" : "chosen");
     fflush(stdout);
     g_ctrl_bot = g_ctrl_human = -1;
+}
+/* Taking a bot out. L takes out the bot being chosen for, else the last one added (the highest port).
+ * Its slot stays filled when its controller just goes away, so the bot first backs out of it with B,
+ * one step at a time: ready -> handicap -> character -> empty, 1.3 s apart (each step has an animation;
+ * a press 0.7 s after the last can be lost). One B too many backs the whole screen out to stage select,
+ * so the bot must know its step, and it counts its own A presses: the one that joined (then it's at the
+ * character step: 1 B), then pick, handicap, ready (3 B). Its A presses are 1.5 s apart at least (one
+ * 1 s after joining was lost), and before backing out from further than the character step it makes
+ * one more A (one too many does nothing once ready), so a lost one is made up for. */
+#define LEAVE_STEP_MS 1300
+static int g_leaving;                   /* bot ports backing out of their slots */
+static int g_leave_b[NPLAYERS];         /* B presses still to make (-1: not worked out yet) */
+static uint32_t g_leave_next[NPLAYERS], g_leave_press[NPLAYERS];
+static int g_a_count[NPLAYERS];         /* A presses a bot has made on the screen since it opened */
+static uint32_t g_a_until[NPLAYERS], g_a_next[NPLAYERS];
+static void leave_done(int p) {
+    g_leaving &= ~(1 << p);
+    g_bots &= ~(1 << p);
+    printf("[bots] player %d has left\n", p + 1);
+    fflush(stdout);
+}
+static void remove_bot(int p) {
+    if (p == g_ctrl_bot) g_ctrl_bot = g_ctrl_human = -1;
+    g_leaving |= 1 << p;
+    g_leave_b[p] = -1;
+    printf("[bots] player %d is no longer a computer player: it leaves its slot\n", p + 1);
+    fflush(stdout);
 }
 static uint32_t g_human_ms[NPLAYERS];   /* when a real controller last reported on each port */
 static uint16_t g_human_buttons[NPLAYERS];
@@ -351,7 +613,8 @@ void bots_human_input(int port, PadState *in, uint32_t now_ms) {
     }
     if (g_ctrl_bot >= 0 && port == g_ctrl_human) { /* choosing a bot's character */
         if (new_dir && g_moves[g_ctrl_bot] * new_dir < 8) g_moves[g_ctrl_bot] += new_dir;
-        if (pressed & 0x100) end_choice(0, now_ms);                      /* A: this one */
+        if (pressed & 0x40) remove_bot(g_ctrl_bot);                      /* L: not this bot after all */
+        else if (pressed & 0x100) end_choice(0, now_ms);                 /* A: this one */
         else if (pressed & 0x10) end_choice(1, now_ms);                  /* Z: a random one */
         else if (now_ms - g_ctrl_since > 20000) end_choice(1, now_ms);   /* nothing chosen */
         if (g_ctrl_bot < 0) g_hold_off[port] = 1; /* chosen: the rest of this press stays off too */
@@ -362,9 +625,18 @@ void bots_human_input(int port, PadState *in, uint32_t now_ms) {
     }
     if (pressed & 0x200) g_charsel_last_b = now_ms;
     if (pressed & 0x1000) g_charsel_last_start = now_ms;
+    int mask = bot_mask();
+    if ((pressed & 0x40) && (mask & ~g_leaving)) { /* L takes the last bot out */
+        int p = NPLAYERS - 1;
+        while (!((mask & ~g_leaving) >> p & 1)) p--;
+        remove_bot(p);
+        g_hold_off[port] = 1;
+        in->buttons = 0;
+        in->trigger_l = 0;
+        return;
+    }
     if (!(pressed & 0x10) || g_ctrl_bot >= 0) return; /* Z adds a bot (one being chosen at a time) */
     g_rand ^= now_ms * 2654435761u;
-    int mask = bot_mask();
     for (int p = 1; p < NPLAYERS; p++) {
         int has_controller = g_human_ms[p] && now_ms - g_human_ms[p] < 1000;
         if (has_controller || (mask >> p & 1)) continue;
@@ -387,23 +659,61 @@ void bots_human_input(int port, PadState *in, uint32_t now_ms) {
 int bots_pad(int port, PadState *out, uint32_t now_ms) {
     if (!bots_active(port)) return 0;
     if (g_game_state != 22) {
+        g_match_ports = 0;
         /* menus: a connected controller that presses nothing, except on the character-select screen.
          * There, each time the screen opens: A to join, the stick right a random number of times
          * (a random character), then A now and then to pick it and get ready */
         memset(out, 0, sizeof *out);
         out->connected = 1;
-        if (!charsel_open()) return 1;
+        if (!charsel_open()) {
+            if (g_leaving >> port & 1) leave_done(port);
+            return (g_bots >> port) & 1;
+        }
         if (g_join_session[port] != g_charsel_session) {
             g_join_session[port] = g_charsel_session;
-            /* after the screen has faded in (an A before that is lost), and not all at once */
-            g_join_ms[port] = now_ms + 1500 + (uint32_t)port * 300;
+            /* after the screen has faded in (an A before that is lost), and not all at once; a bot
+             * added later joins straight away */
+            uint32_t age = charsel_age_ms();
+            g_join_ms[port] = age < 1500 ? now_ms + (1500 - age) + (uint32_t)port * 300 : now_ms;
+            if (getenv("SFA_BOTS_DEBUG")) {
+                printf("[bots] player %d joins in %u ms\n", port + 1, g_join_ms[port] - now_ms);
+                fflush(stdout);
+            }
             g_steps[port] = (int)(bots_rand() % 6);
+            g_a_count[port] = 0;
             if (g_choice[port] == CHOICE_MANUAL && g_ctrl_bot != port) g_choice[port] = CHOICE_RANDOM;
+        }
+        if (g_leaving >> port & 1) { /* taken out: back out of the slot, one B a step, then gone */
+            if (!g_a_count[port] && now_ms < g_join_ms[port]) { leave_done(port); return 0; } /* not in yet */
+            if (g_leave_b[port] < 0 && now_ms + 200 >= g_a_next[port] && now_ms >= g_a_until[port]) {
+                /* settled (1.3 s after its last A): joined only (1 step back) or ready (3, once it has
+                 * made the extra A) */
+                if (g_a_count[port] == 1) g_leave_b[port] = 1;
+                else if (g_a_count[port] >= 4) g_leave_b[port] = 3;
+                g_leave_next[port] = now_ms;
+            }
+            if (g_leave_b[port] >= 0) {
+                if (now_ms >= g_leave_next[port]) {
+                    if (!g_leave_b[port]) { leave_done(port); return 0; }
+                    g_leave_b[port]--;
+                    g_leave_next[port] = now_ms + LEAVE_STEP_MS;
+                    g_leave_press[port] = now_ms + 150;
+                }
+                if (now_ms < g_leave_press[port]) out->buttons |= 0x200;
+                return 1;
+            }
+            /* not settled yet: carry on getting ready */
         }
         if (now_ms < g_join_ms[port]) return 1;
         uint32_t t = now_ms - g_join_ms[port];
-        if (t < 150) { out->buttons |= 0x100; return 1; }      /* join */
+        if (!g_a_count[port]) { /* join */
+            g_a_count[port] = 1;
+            g_a_until[port] = now_ms + 150;
+            g_a_next[port] = now_ms + 1500;
+        }
+        if (now_ms < g_a_until[port]) { out->buttons |= 0x100; return 1; }
         if (t < 900) return 1;
+        int want_a = 0; /* pick, handicap, ready (an A once ready does nothing) */
         if (g_choice[port] != CHOICE_RANDOM) { /* the character a person is choosing for it */
             if (now_ms < g_press_until[port]) { /* a step left or right in progress */
                 out->buttons |= g_press_dir[port] > 0 ? 0x2 : 0x1;
@@ -416,43 +726,118 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
                 out->buttons |= g_press_dir[port] > 0 ? 0x2 : 0x1;
                 out->stick_x = (int8_t)(g_press_dir[port] * 100);
             } else if (g_choice[port] == CHOICE_PICKED && !g_moves[port] && now_ms >= g_move_next[port] &&
-                       now_ms - g_picked_ms[port] >= 300 && (now_ms - g_picked_ms[port] - 300) % 1500 < 120)
-                out->buttons |= 0x100; /* pick, handicap, ready */
-            return 1;
+                       now_ms - g_picked_ms[port] >= 300)
+                want_a = 1;
+        } else {
+            uint32_t steps_end = 900 + (uint32_t)g_steps[port] * 450;
+            if (t < steps_end) {                                   /* next character */
+                if ((t - 900) % 450 < 150) { out->buttons |= 0x2; out->stick_x = 100; }
+            } else if (t >= steps_end + 300)
+                want_a = 1;
         }
-        uint32_t steps_end = 900 + (uint32_t)g_steps[port] * 450;
-        if (t < steps_end) {                                   /* next character */
-            if ((t - 900) % 450 < 150) { out->buttons |= 0x2; out->stick_x = 100; }
-        } else if (t >= steps_end + 300 && (t - steps_end) % 1500 < 120)
-            out->buttons |= 0x100; /* pick, handicap, ready (more A once ready does nothing) */
+        /* A presses 1.5 s apart at least: one sooner after the last step can be lost */
+        if (want_a && now_ms >= g_a_next[port]) {
+            g_a_count[port]++;
+            g_a_until[port] = now_ms + 120;
+            g_a_next[port] = now_ms + 1500;
+            out->buttons |= 0x100;
+        }
         return 1;
     }
     if (!(bot_mask() >> port & 1)) return 0;
     Pose me, other;
+    BotMind *m = &g_mind[port];
+    memset(out, 0, sizeof *out);
+    out->connected = 1;
     if (!pose(port, &me)) { /* no player object: defeated, waiting to come back -> press A */
-        BotMind *dm = &g_mind[port];
-        if (dm->alive) { /* it just died: if it was falling, remember where it went over the edge */
-            dm->alive = 0;
-            if (dm->hist[0][1] - dm->hist[3][1] > 8.0f) haz_add(dm->hist[0][0], dm->hist[0][1], dm->hist[0][2]);
+        if (m->alive) { /* it just died: if it was falling, remember where it went over the edge */
+            m->alive = 0;
+            if (m->hist[0][1] - m->hist[3][1] > 8.0f) haz_add(m->hist[0][0], m->hist[0][1], m->hist[0][2]);
         }
-        memset(out, 0, sizeof *out);
-        out->connected = 1;
+        m->veh_goal = 0;
         if (now_ms % 600 < 150) out->buttons |= 0x100;
         return 1;
     }
-    /* target: the nearest other player */
+    if (!m->rng) m->rng = 0x9E3779B9u * (uint32_t)(port + 1) ^ now_ms;
+    if (!m->alive) { /* (back) in the game: start its history afresh */
+        m->alive = 1;
+        for (int k = 0; k < 4; k++) { m->hist[k][0] = me.x; m->hist[k][1] = me.y; m->hist[k][2] = me.z; }
+        m->flier = (next_rand(m) & 1) || getenv("SFA_BOTS_FLY") != NULL; /* half of the time it likes the Arwing */
+    }
+
+    /* target: the nearest other player (wherever they are: on foot or aboard a vehicle) */
     int target = -1;
     float best = 1e30f, tx = 0, tz = 0, ty = 0;
-    BotMind *m = &g_mind[port];
+    float route = -1.0f; /* on foot: the walking distance to the target over the learned map (-1: unknown) */
+    int my_node = me.veh ? -1 : nav_nearest(me.x, me.y, me.z);
     for (int pass = 0; pass < 2 && target < 0; pass++) /* second pass: everyone is ignored, take any */
         for (int p = 0; p < NPLAYERS; p++) {
             if (p == port || !pose(p, &other) || (pass == 0 && now_ms < m->ignore_until[p])) continue;
-            float dx = other.x - me.x, dy = (other.y - me.y) * 3.0f, dz = other.z - me.z;
-            float d = dx * dx + dy * dy + dz * dz; /* height counts extra: another floor is far */
-            if (d < best) { best = d; target = p; tx = other.x; ty = other.y; tz = other.z; }
+            float hy = me.veh ? 1.0f : 3.0f; /* on foot, height counts extra: another floor is far */
+            float dx = other.x - me.x, dy = (other.y - me.y) * hy, dz = other.z - me.z;
+            float d = sqrtf(dx * dx + dy * dy + dz * dz), r = -1.0f;
+            if (my_node >= 0 && !other.veh) { /* how far it really is to walk there, if the map knows */
+                if (nav_route(my_node, nav_nearest(other.x, other.y, other.z), &r) >= 0) { if (r > d) d = r; }
+                else {
+                    r = -1.0f;
+                    if (fabsf(other.y - me.y) > 6.0f) d *= 3.0f; /* another floor, no known way up: last */
+                }
+            }
+            if (d * d < best) { best = d * d; target = p; tx = other.x; ty = other.y; tz = other.z; route = r; }
         }
-    memset(out, 0, sizeof *out);
-    out->connected = 1;
+    if (me.veh) {
+        if (me.kind != VEH_ARWING) { /* (bots only take Arwings) get out */
+            if (now_ms % 2000 < 150) out->buttons |= 0x10;
+            return 1;
+        }
+        if (target < 0) return 1;
+        /* a chase that isn't closing in (the Arwings fly at one speed: someone flying away stays as far):
+         * no nearer after 5 s while over 120 away -> leave them for 8 s and take someone else */
+        float d = sqrtf(best);
+        if (target != m->chase_target || d < 120.0f || d < m->chase_dist - 15.0f) {
+            m->chase_target = target; m->chase_dist = d; m->chase_since = now_ms;
+        } else if (now_ms - m->chase_since > 5000) {
+            m->ignore_until[target] = now_ms + 8000;
+            m->chase_since = now_ms;
+        }
+        return fly(port, &me, tx, ty, tz, out, now_ms);
+    }
+
+    /* an Arwing to fly: a bot that likes flying goes for a free one nearby when nobody is close */
+    if (m->veh_goal && (veh_kind(m->veh_goal) != VEH_ARWING || veh_taken(m->veh_goal) ||
+                        now_ms - m->veh_goal_since > 15000)) {
+        if (now_ms - m->veh_goal_since > 15000) { /* couldn't get there: not for a while */
+            m->veh_skip = m->veh_goal;
+            m->veh_pause_until = now_ms + 30000;
+        }
+        m->veh_goal = 0;
+    }
+    if (!m->veh_goal && m->flier && now_ms >= m->veh_pause_until && !getenv("SFA_BOTS_NO_VEHICLES") && (target < 0 || best > 60.0f * 60.0f)) {
+        float vbest = 90.0f * 90.0f;
+        for (int i = 0; i < g_nveh; i++) {
+            uint32_t v = g_veh[i].obj;
+            if (g_veh[i].kind != VEH_ARWING || g_frame - g_veh[i].frame > 30 || v == m->veh_skip || veh_taken(v))
+                continue;
+            int claimed = 0; /* another bot is on its way to it */
+            for (int p = 0; p < NPLAYERS; p++) if (p != port && g_mind[p].veh_goal == v) claimed = 1;
+            float vx = rdf(v + 0x70) - me.x, vy = (rdf(v + 0x74) - me.y) * 3.0f, vz = rdf(v + 0x78) - me.z;
+            float d = vx * vx + vy * vy + vz * vz;
+            if (!claimed && d < vbest) { vbest = d; m->veh_goal = v; }
+        }
+        if (m->veh_goal) m->veh_goal_since = now_ms;
+    }
+    int boarding = 0;
+    if (m->veh_goal) {
+        float vx = rdf(m->veh_goal + 0x70), vy = rdf(m->veh_goal + 0x74), vz = rdf(m->veh_goal + 0x78);
+        float d = sqrtf((vx - me.x) * (vx - me.x) + (vy - me.y) * (vy - me.y) + (vz - me.z) * (vz - me.z));
+        if (d < 7.0f) { /* there: Z gets in */
+            if (now_ms % 600 < 150) out->buttons |= 0x10;
+            return 1;
+        }
+        boarding = 1;
+        tx = vx; ty = vy; tz = vz;
+        if (target < 0) target = port; /* (only used as an index below) */
+    }
     if (target < 0) return 1;
 
     float dx = tx - me.x, dz = tz - me.z, dist = sqrtf(dx * dx + dz * dz);
@@ -464,10 +849,6 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
     float deg = fabsf(ang) * 57.3f;
 
     /* progress check every 250 ms: hardly moving while trying to walk means something is in the way */
-    if (!m->alive) { /* (back) in the game: start its history afresh */
-        m->alive = 1;
-        for (int k = 0; k < 4; k++) { m->hist[k][0] = me.x; m->hist[k][1] = me.y; m->hist[k][2] = me.z; }
-    }
     if (now_ms - m->last_check >= 250) {
         memmove(m->hist[0], m->hist[1], sizeof m->hist[0] * 3);
         m->hist[3][0] = me.x; m->hist[3][1] = me.y; m->hist[3][2] = me.z;
@@ -479,19 +860,22 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
 
     float steer = ang; /* where to turn: the target, a waypoint on the way to it, or the wander heading */
     float dy = ty - me.y;
-    int walk = deg < 50 && (dist > 18 || fabsf(dy) > 4);
-    if (!m->idle_since) m->idle_since = now_ms;
+    /* in the open: the way there is about as long as the straight line (a way much longer means
+     * something is in between: a wall, a floor) */
+    int clear = boarding || (route < 0.0f ? fabsf(dy) < 4.0f : route < sqrtf(dist * dist + dy * dy) * 1.4f + 10.0f);
+    int walk = deg < 50 && (dist > 18 || fabsf(dy) > 4 || boarding || !clear);
+    if (!m->idle_since || (clear && !boarding && deg < 15 && dist < 170)) m->idle_since = now_ms; /* (busy shooting) */
     if (now_ms - m->idle_since > 3000 && now_ms >= m->wander_until) {
         /* standing still for 3 s (shooting at a wall, below a ledge...): leave that target for a while */
-        if (!m->rng) m->rng = 0x9E3779B9u * (uint32_t)(port + 1) ^ now_ms;
-        m->ignore_until[target] = now_ms + 6000;
+        if (boarding) { m->veh_skip = m->veh_goal; m->veh_goal = 0; m->veh_pause_until = now_ms + 30000; }
+        else m->ignore_until[target] = now_ms + 6000;
         float h = atan2f(me.fz, me.fx) + 1.57f + (float)(next_rand(m) % 1000) / 1000.0f * 3.14f;
         m->wander_x = cosf(h);
         m->wander_z = sinf(h);
         m->wander_until = now_ms + 2500;
         m->idle_since = now_ms;
     }
-    if (dist > 30 || fabsf(dy) > 4) { /* not right there: follow the learned map if it knows a way */
+    if (dist > 30 || fabsf(dy) > 4 || !clear) { /* not right there: follow the learned map if it knows a way */
         int wp = nav_next(nav_nearest(me.x, me.y, me.z), nav_nearest(tx, ty, tz));
         if (wp >= 0) {
             float wx = g_nav[wp].x - me.x, wz = g_nav[wp].z - me.z, wd = sqrtf(wx * wx + wz * wz);
@@ -508,7 +892,6 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
     }
     if (walk && haz_near(me.x + me.fx / flen * 8.0f, me.y, me.z + me.fz / flen * 8.0f, 7.0f)) {
         /* a known drop ahead: turn back instead */
-        if (!m->rng) m->rng = 0x9E3779B9u * (uint32_t)(port + 1) ^ now_ms;
         float h = atan2f(me.fz, me.fx) + 3.14f + ((float)(next_rand(m) % 1000) / 1000.0f - 0.5f) * 1.5f;
         m->wander_x = cosf(h);
         m->wander_z = sinf(h);
@@ -518,7 +901,6 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
     if (walk) {
         out->stick_y = 100;
         if (now_ms - m->still_since > 1000) { /* walked into something: head off somewhere else */
-            if (!m->rng) m->rng = 0x9E3779B9u * (uint32_t)(port + 1) ^ now_ms;
             float h = atan2f(me.fz, me.fx) + 1.57f + (float)(next_rand(m) % 1000) / 1000.0f * 3.14f;
             m->wander_x = cosf(h);
             m->wander_z = sinf(h);
@@ -530,15 +912,50 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
     }
     int turn = (int)(steer * 120.0f); /* full deflection beyond ~48 degrees */
     out->stick_x = (int8_t)(turn > 100 ? 100 : turn < -100 ? -100 : turn);
-    if (deg < 10 && dist < 150 && now_ms % 300 < 100) out->buttons |= 0x100; /* A: fire */
+    /* stuck: turning hard for 1.5 s without the facing changing, or walking for 2.5 s without getting
+     * anywhere (wandering off included): back off and jump for 0.7 s */
+    if (abs(out->stick_x) < 60 || fabsf(me.fx * m->turn_fz - me.fz * m->turn_fx) / flen > 0.2f) {
+        m->turn_since = now_ms; m->turn_fx = me.fx / flen; m->turn_fz = me.fz / flen;
+    }
+    if (now_ms >= m->unstick_until + 2000 && (now_ms - m->turn_since > 1500 || (walk && now_ms - m->still_since > 2500))) {
+        m->unstick_until = now_ms + 700;
+        m->turn_since = now_ms;
+        m->still_since = now_ms;
+    }
+    if (now_ms < m->unstick_until) {
+        out->stick_y = -100;
+        out->stick_x = (int8_t)((m->rng >> 9 & 1) ? 60 : -60);
+        if (now_ms + 450 > m->unstick_until) out->buttons |= 0x200; /* B: jump */
+    }
+    if (!boarding && clear) {
+        foot_fire(deg, dist, dy, out, now_ms);
+        /* shots that don't land: firing at someone for 2.5 s without their health (+0xDE: 480 when full,
+         * a blaster shot takes 60) going down means something is in the way: leave them for a while */
+        int hp = other_hp(target);
+        if (out->buttons & 0x100) m->last_fire = now_ms;
+        if (now_ms - m->last_fire < 400) {
+            if (!m->fire_since || m->fire_target != target || hp < 0) {
+                m->fire_since = now_ms; m->fire_target = target; m->fire_hp = hp;
+            } else if (now_ms - m->fire_since > 2500) {
+                if (hp >= m->fire_hp) {
+                    m->ignore_until[target] = now_ms + 5000;
+                    m->idle_since = now_ms - 3000; /* and move on from here */
+                }
+                m->fire_since = now_ms; m->fire_hp = hp;
+            }
+        } else {
+            m->fire_since = 0;
+        }
+    }
     static int debug = -1; /* SFA_BOTS_DEBUG=1: each bot's view every 5 s */
     if (debug < 0) debug = getenv("SFA_BOTS_DEBUG") != NULL;
     static uint32_t last_dbg[NPLAYERS];
     if (debug && now_ms - last_dbg[port] >= 5000) {
         last_dbg[port] = now_ms;
-        printf("[bot %d] at (%.0f, %.0f, %.0f) facing (%.2f, %.2f) -> player %d at %.0f (dy %.0f), angle %.0f, %s%s, "
-               "stick %d,%d\n", port + 1, me.x, me.y, me.z, me.fx, me.fz, target + 1, dist, dy, ang * 57.3f,
-               now_ms < m->wander_until ? "wandering" : "chasing", walk ? " walking" : "", out->stick_x, out->stick_y);
+        printf("[bot %d] at (%.0f, %.0f, %.0f) facing (%.2f, %.2f) -> %s %d at %.0f (dy %.0f), angle %.0f, %s%s, "
+               "stick %d,%d\n", port + 1, me.x, me.y, me.z, me.fx, me.fz, boarding ? "Arwing for" : "player",
+               boarding ? port + 1 : target + 1, dist, dy, ang * 57.3f,
+               now_ms < m->wander_until ? "wandering" : clear ? "chasing" : "going round", walk ? " walking" : "", out->stick_x, out->stick_y);
         fflush(stdout);
     }
     return 1;

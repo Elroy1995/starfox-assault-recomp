@@ -73,7 +73,8 @@ controllers for VS mode's split screen: each one is a player in the order you co
 start screen lists them; a controller's player light shows its number). Computer players: on VS
 mode's character screen, press Z (R1 / RB on most pads) to put a bot in the next empty slot, then
 choose its character with left/right and press A (or press Z again for a random one); the bot then
-gets ready by itself. Bots stay for rematches; backing out of the character screen removes them.
+gets ready by itself. L (left trigger) takes the last bot out again (it steps out of its slot over a
+few seconds). Bots stay for rematches; backing out of the character screen removes them all.
 A pad SDL doesn't recognise gets the usual generic layout; if its buttons come out wrong, put a
 gamecontrollerdb.txt (the community list of controller layouts) in the user folder.
 The keyboard is player 1:
