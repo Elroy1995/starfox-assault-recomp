@@ -18,6 +18,19 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+ONLINE_TXT = """Online
+------
+VS Mode > Number of Players > Online (the row under 4 Players): Quick Match, the list of open rooms,
+making a room (public, or private with a code to give friends) and joining with a code. When the
+room's host starts, every player's game restarts into the match (a few seconds).
+For now the room server runs on one of your own PCs: server/room_server.py (Python 3), or on Windows
+double-click server/start-room-server.bat. It shows the address to enter in the game (Online >
+Room server); on the PC running it, enter 127.0.0.1. Other devices (a Steam Deck too) must be on the
+same home network, and Windows asks once to let Python through its firewall: allow it on private
+networks. The name you show to others and the server's address are kept in user/online.cfg.
+
+"""
+
 PLAY_TXT = """Star Fox: Assault - static recompilation ({platform})
 =====================================================
 
@@ -72,9 +85,9 @@ Any SDL game controller (the Steam Deck's own controls included), or the keyboar
 controllers for VS mode's split screen: each one is a player in the order you connect them (the
 start screen lists them; a controller's player light shows its number). Computer players: on VS
 mode's character screen, press Z (R1 / RB on most pads) to put a bot in the next empty slot, then
-choose its character with left/right and press A (or press Z again for a random one); the bot then
-gets ready by itself. L (left trigger) takes the last bot out again (it steps out of its slot over a
-few seconds). Bots stay for rematches; backing out of the character screen removes them all.
+choose its character with left/right and press A, then its handicap with left/right and A (or press
+Z again for a random character, which keeps the handicap as it is); the bot then gets ready by itself.
+L (left trigger) takes the last bot out again (it steps out of its slot over a few seconds). Bots stay for rematches; backing out of the character screen removes them all.
 A pad SDL doesn't recognise gets the usual generic layout; if its buttons come out wrong, put a
 gamecontrollerdb.txt (the community list of controller layouts) in the user folder.
 The keyboard is player 1:
@@ -83,18 +96,7 @@ The keyboard is player 1:
     L: Q             R: E                 START: Enter
 F11 or Alt+Enter toggles fullscreen.
 
-Online
-------
-VS Mode > Number of Players > Online (the row under 4 Players): Quick Match, the list of open rooms,
-making a room (public, or private with a code to give friends) and joining with a code. When the
-room's host starts, every player's game restarts into the match (a few seconds).
-For now the room server runs on one of your own PCs: server/room_server.py (Python 3), or on Windows
-double-click server/start-room-server.bat. It shows the address to enter in the game (Online >
-Room server); on the PC running it, enter 127.0.0.1. Other devices (a Steam Deck too) must be on the
-same home network, and Windows asks once to let Python through its firewall: allow it on private
-networks. The name you show to others and the server's address are kept in user/online.cfg.
-
-Options
+{online}Options
 -------
 {help}
 Saves (memory card files) are kept in user/GF7E01/card_a/.
@@ -148,17 +150,19 @@ def main():
             f.write(LAUNCHER)
         os.chmod(launcher, os.stat(launcher).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    srv = os.path.join(dest, "server")  # the online room server (Python)
-    os.makedirs(srv)
-    shutil.copy2(os.path.join(ROOT, "recomp", "server", "room_server.py"), srv)
-    if is_win:
-        shutil.copy2(os.path.join(ROOT, "recomp", "server", "start-room-server.bat"), srv)
+    online = os.environ.get("SFA_PACKAGE_ONLINE") == "1"  # online play is hidden for now (online.c: SFA_ONLINE=1)
+    if online:
+        srv = os.path.join(dest, "server")  # the online room server (Python)
+        os.makedirs(srv)
+        shutil.copy2(os.path.join(ROOT, "recomp", "server", "room_server.py"), srv)
+        if is_win:
+            shutil.copy2(os.path.join(ROOT, "recomp", "server", "start-room-server.bat"), srv)
 
     help_text = subprocess.run([os.path.join(dest, exe_name), "--help"], capture_output=True, text=True,
                                cwd=dest).stdout.strip()
     run = "sfa.exe" if is_win else "./sfa.sh (fullscreen; add it to Steam as a non-Steam game) or ./sfa"
     with open(os.path.join(dest, "PLAY.txt"), "w", newline="\n" if not is_win else "\r\n") as f:
-        f.write(PLAY_TXT.format(platform=plat, run=run, help=help_text))
+        f.write(PLAY_TXT.format(platform=plat, run=run, help=help_text, online=ONLINE_TXT if online else ""))
 
     print(f"folder: {dest}")
     if args.no_archive:
