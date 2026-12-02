@@ -49,6 +49,7 @@ typedef struct {
     GxPrimKind kind;
     uint32_t serial;        /* render-state serial (gx.c): equal serial means equal state */
     uint32_t first, count;  /* into the frame's vertex array */
+    uint8_t skip;           /* not shown (another player's view, gx_show_one_view) */
 } GxBatch;
 
 typedef struct {
@@ -62,6 +63,7 @@ typedef struct {
     float color[4];
     float depth;
     uint8_t clear_color, clear_depth;
+    uint8_t skip;            /* (as GxBatch.skip) */
 } GxClear;
 
 /* EFB copies to texture done on the GPU: before batch at_batch, the renderer converts the EFB
@@ -138,5 +140,9 @@ void gx_init(void);
 void gx_pi_wptr_write(uint32_t v);   /* PI FIFO write pointer (0xCC003014) */
 uint32_t gx_pi_wptr_read(void);
 void gx_profile_report(void);
+
+/* gx.c: show only view `index` (0-based, in player order) of the `count` views a VS frame draws (netplay, bots.c);
+ * index -1 shows all */
+void gx_show_one_view(int index, int count);
 
 #endif

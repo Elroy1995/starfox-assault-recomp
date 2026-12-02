@@ -60,4 +60,34 @@ int launcher_widescreen(void); /* the saved aspect: 0 4:3, 1 16:9 */
 int launcher_res_scale(void); /* the saved internal resolution: 1-4 times, 0 Auto */
 extern int g_force_60fps; /* hle.c: 60 fps option from the launcher (SFA_60FPS overrides) */
 
+/* netplay.c: online rooms through the room server */
+#define NET_MAX_ROOMS 50
+typedef struct { char code[8], host[20]; int players, max, ping; } NetRoomInfo;
+typedef struct {
+    int state;               /* 0 off, 1 connecting, 2 connected (no room), 3 in a room, 4 match starting,
+                              * 5 the game must restart with `ticket` to start the match, -1 failed */
+    char ticket[96];
+    char code[8];            /* in a room: its code, the others below */
+    int pub, max, slot, n;   /* slot: this player's (0 = the room's host) */
+    char names[4][20];
+    int pings[4];
+    NetRoomInfo rooms[NET_MAX_ROOMS]; /* the last room list, lowest ping first */
+    int nrooms, my_ping;
+    unsigned list_serial;    /* bumped by each room list */
+    char error[120];         /* the last thing the server turned down */
+    unsigned error_serial;
+} NetRooms;
+int netplay_room_connect(const char *name);
+void netplay_room_get(NetRooms *out);
+int netplay_room_list(void);
+int netplay_room_create(int public_room, int max_players);
+int netplay_room_join(const char *code);
+int netplay_room_quick(void);
+int netplay_room_kick(int slot);
+int netplay_room_start(int restart); /* restart: from the game's menu (every game restarts into the match) */
+void netplay_room_disconnect(void);
+void netplay_room_set_server(const char *addr); /* "host[:port]" */
+const char *netplay_room_name(void);
+int netplay_room_leave(void);
+
 #endif

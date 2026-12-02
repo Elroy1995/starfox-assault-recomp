@@ -251,10 +251,53 @@ static void remove_controller(SDL_JoystickID id) {
         }
 }
 
+/* typing (online.c's code and name fields): letters type instead of pressing buttons; Enter is A, Escape B,
+ * the arrows still move */
+static volatile int g_text_mode, g_text_on;
+static SDL_mutex *g_typed_lock;
+static char g_typed[64];
+void video_text_mode(int on) { g_text_mode = on; }
+/* what was typed since the last call ('\b' for Backspace) */
+int video_take_typed(char *out, int n) {
+    if (!g_typed_lock) { out[0] = 0; return 0; }
+    SDL_LockMutex(g_typed_lock);
+    int len = (int)strlen(g_typed);
+    if (len > n - 1) len = n - 1;
+    memcpy(out, g_typed, (size_t)len);
+    out[len] = 0;
+    g_typed[0] = 0;
+    SDL_UnlockMutex(g_typed_lock);
+    return len;
+}
+static void typed_add(const char *t) {
+    if (!g_typed_lock) g_typed_lock = SDL_CreateMutex();
+    SDL_LockMutex(g_typed_lock);
+    size_t L = strlen(g_typed);
+    for (; *t && L + 1 < sizeof g_typed; t++) g_typed[L++] = *t;
+    g_typed[L] = 0;
+    SDL_UnlockMutex(g_typed_lock);
+}
+
 static void poll_keyboard(void) {
     const Uint8 *k = SDL_GetKeyboardState(NULL);
     PadState p = {0};
     p.connected = 1;
+    if (g_text_mode != g_text_on) { /* on this thread, which owns the window */
+        g_text_on = g_text_mode;
+        if (g_text_on) SDL_StartTextInput(); else SDL_StopTextInput();
+    }
+    if (g_text_on) {
+        if (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER]) p.buttons |= 0x100;
+        if (k[SDL_SCANCODE_ESCAPE]) p.buttons |= 0x200;
+        if (k[SDL_SCANCODE_LEFT]) p.stick_x = -100;
+        if (k[SDL_SCANCODE_RIGHT]) p.stick_x = 100;
+        if (k[SDL_SCANCODE_UP]) p.stick_y = 100;
+        if (k[SDL_SCANCODE_DOWN]) p.stick_y = -100;
+        SDL_LockMutex(g_pad_lock);
+        g_kbd = p;
+        SDL_UnlockMutex(g_pad_lock);
+        return;
+    }
     if (k[SDL_SCANCODE_RETURN]) p.buttons |= 0x1000;
     if (k[SDL_SCANCODE_SPACE] || k[SDL_SCANCODE_J]) p.buttons |= 0x100;
     if (k[SDL_SCANCODE_K] || k[SDL_SCANCODE_BACKSPACE]) p.buttons |= 0x200;
@@ -494,6 +537,7 @@ static SDL_mutex *g_qlock;
 static SDL_cond *g_qcond;
 static GxFrame *g_pending_frame;
 static volatile int g_quit;
+int video_quitting(void) { return g_quit; }
 static int g_dump;
 /* Internal resolution: the EFB is drawn at g_rs times its real size (1 = the console's 640x528).
  * Guest-visible sizes stay the same; only the GL framebuffer, scissor, EFB copy textures and
@@ -600,10 +644,20 @@ void video_copy_segment(GxFrame *frame) {
 
 /* ---- renderer --------------------------------------------------------------------------------- */
 static SDL_Window *g_window;
+SDL_Window *video_sdl_window(void) { return g_window; }
 extern uint64_t g_t_render; /* gx.c, SFA_PROFILE */
 static int g_prof_render;
 static unsigned g_shader_compiles; /* TEV programs built for the game (see the shader cache) */
 static int g_fullscreen, g_window_w = 1280, g_window_h = 960;
+/* online.c: the window as it is now, so the game restarts into an online match the same */
+int video_fullscreen(void) { return g_fullscreen; }
+void video_window_size(int *w, int *h) {
+    *w = g_window_w;
+    *h = g_window_h;
+    extern SDL_Window *video_sdl_window(void);
+    SDL_Window *win = video_sdl_window();
+    if (win && !g_fullscreen) SDL_GetWindowSize(win, w, h);
+}
 void video_set_window(int fullscreen, int w, int h) {
     g_fullscreen = fullscreen;
     if (w > 0 && h > 0) { g_window_w = w; g_window_h = h; }
@@ -1139,6 +1193,11 @@ static void apply_state(const GxState *s) {
     glActiveTexture(GL_TEXTURE0);
 }
 
+/* --dump-frames: where pictures go (SFA_FRAMES_DIR, testing: two copies at once) */
+static const char *frames_dir(void) {
+    const char *d = getenv("SFA_FRAMES_DIR");
+    return d && *d ? d : "build/GF7E01/frames";
+}
 static void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
@@ -1167,6 +1226,7 @@ static void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
 
 static void draw_toast(int ww, int wh);
 static void ui_flush(int ww, int wh);
+static void frame_overlay(int ww, int wh, int dx, int dy, int dw, int dh);
 static void render(GxFrame *f) {
     uint32_t render_start = SDL_GetTicks();
     Uint32 up0 = SDL_GetTicks();
@@ -1191,6 +1251,7 @@ static void render(GxFrame *f) {
                 continue;
             }
             GxClear *cl = &f->clears[next_clear++];
+            if (cl->skip) continue;
             glDisable(GL_SCISSOR_TEST);
             glColorMask(1, 1, 1, 1);
             glDepthMask(1);
@@ -1201,6 +1262,18 @@ static void render(GxFrame *f) {
         }
         if (b == f->nbatches) break;
         GxBatch *bt = &f->batches[b];
+        if (bt->skip) {
+            static int dbg = -1;
+            static Uint32 last;
+            if (dbg < 0) dbg = getenv("SFA_NET_SOLO_DEBUG") != NULL;
+            if (dbg && SDL_GetTicks() - last > 3000) {
+                last = SDL_GetTicks();
+                uint32_t sk = 0;
+                for (uint32_t k = 0; k < f->nbatches; k++) sk += f->batches[k].skip;
+                printf("[solo] frame: %u of %u draws not shown\n", sk, f->nbatches);
+            }
+            continue;
+        }
         apply_state(&bt->state);
         GLenum mode = bt->kind == GX_PRIM_LINES ? GL_LINES : bt->kind == GX_PRIM_POINTS ? GL_POINTS : GL_TRIANGLES;
         glDrawArrays(mode, (GLint)bt->first, (GLsizei)bt->count);
@@ -1251,6 +1324,7 @@ static void render(GxFrame *f) {
     int dw = (int)(aw * scale), dh = (int)(sh * scale), dx = (ww - dw) / 2, dy = (wh - dh) / 2;
     glBlitFramebuffer(SX(sx), gy0, SX(sx + sw), gy1, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
+    frame_overlay(ww, wh, dx, dy, dw, dh);
     draw_toast(ww, wh);
     if (g_dump) {
         static uint8_t *pix;
@@ -1259,7 +1333,7 @@ static void render(GxFrame *f) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
         glReadPixels(SX(sx), gy0, SX(sx + sw) - SX(sx), sh * g_rs, GL_RGBA, GL_UNSIGNED_BYTE, pix);
         char path[256];
-        snprintf(path, sizeof path, "build/GF7E01/frames/frame_%05u.bmp", f->number);
+        snprintf(path, sizeof path, "%s/frame_%05u.bmp", frames_dir(), f->number);
         static int every = 0; /* SFA_DUMP_EVERY=<n> (testing): every n-th frame instead */
         if (!every) every = getenv("SFA_DUMP_EVERY") ? atoi(getenv("SFA_DUMP_EVERY")) : 15;
         if (every < 1) every = 1;
@@ -1268,7 +1342,7 @@ static void render(GxFrame *f) {
         static int in22, skip = -1; /* SFA_DUMP_SKIP=<n>: not the first n frames of the match */
         if (skip < 0) skip = getenv("SFA_DUMP_SKIP") ? atoi(getenv("SFA_DUMP_SKIP")) : 0;
         if (g_game_state == 22) in22++;
-        if (getenv("SFA_DUMP_EVERY") && (g_game_state != 22 || dumped >= 400 || in22 < skip)) { /* (then only 400, in a VS match) */ }
+        if (getenv("SFA_DUMP_EVERY") && !getenv("SFA_DUMP_ALL") && (g_game_state != 22 || dumped >= 400 || in22 < skip)) { /* (then only 400, in a VS match; SFA_DUMP_ALL=1: everywhere) */ }
         else if (n++ % every == 0 && ++dumped) write_bmp(path, pix, SX(sx + sw) - SX(sx), sh * g_rs); /* every 15th frame */
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1520,6 +1594,48 @@ static void draw_toast(int ww, int wh) {
     ui_flush(ww, wh);
 }
 
+/* ---- overlays for the rest of the runtime (online.c) ---------------------------------------------------------
+ * A modal overlay (the game thread waits, like for the picker): video_overlay_show(fn) shows the last frame with
+ * fn(ww, wh) drawing over it until video_overlay_show(NULL). A frame overlay: fn(ww, wh, x, y, w, h) runs after
+ * every presented game frame, x/y/w/h being where the game's 640-wide picture is in the window. The draw functions
+ * call vui_begin, then vui_rect / vui_text (window pixels), then vui_end. */
+static void (*volatile g_overlay_fn)(int ww, int wh);
+static void (*volatile g_frame_overlay_fn)(int ww, int wh, float x, float y, float w, float h);
+void video_overlay_show(void (*fn)(int ww, int wh)) { g_overlay_fn = fn; }
+void video_frame_overlay(void (*fn)(int ww, int wh, float x, float y, float w, float h)) { g_frame_overlay_fn = fn; }
+int vui_begin(void) {
+    ui_setup();
+    g_ui_nrects = g_ui_ntext = 0;
+    return g_ui_ready == 1;
+}
+void vui_end(int ww, int wh) { ui_flush(ww, wh); }
+void vui_rect(float x, float y, float w, float h, const float c[4]) { ui_rect(x, y, w, h, c); }
+void vui_text(const char *t, float x, float y, float size, const float c[4], int bold) { ui_text(t, x, y, size, c, bold); }
+float vui_text_w(const char *t, float size) { return ui_text_w(t, size); }
+void vui_text_centered(const char *t, float cx, float y, float size, const float c[4], int bold) {
+    ui_text_centered(t, cx, y, size, c, bold);
+}
+static void dump_window(const char *name, int ww, int wh) {
+    static Uint32 last;
+    if (SDL_GetTicks() - last < 500) return;
+    last = SDL_GetTicks();
+    uint8_t *pix = malloc((size_t)ww * wh * 4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, pix); /* bottom-up rows, as write_bmp takes */
+    char path[256];
+    snprintf(path, sizeof path, "%s/%s_%06u.bmp", frames_dir(), name, (unsigned)SDL_GetTicks());
+    write_bmp(path, pix, ww, wh);
+    free(pix);
+}
+
+static void frame_overlay(int ww, int wh, int dx, int dy, int dw, int dh) {
+    if (!g_frame_overlay_fn) return;
+    g_ui_nrects = g_ui_ntext = 0;
+    g_frame_overlay_fn(ww, wh, (float)dx, (float)dy, (float)dw, (float)dh); /* draws with vui_end if it draws */
+    if (g_dump && (g_ui_nrects || g_ui_ntext)) dump_window("window", ww, wh);
+    g_ui_nrects = g_ui_ntext = 0;
+}
+
 /* While the game waits on the picker no frames come: show the last one again with the picker over it. */
 static void present_picker(void) {
     int ww, wh;
@@ -1536,6 +1652,13 @@ static void present_picker(void) {
     double scale = ww / aw < (double)wh / sh ? ww / aw : (double)wh / sh;
     int dw = (int)(aw * scale), dh = (int)(sh * scale), dx = (ww - dw) / 2, dy = (wh - dh) / 2;
     glBlitFramebuffer(SX(sx), gy0, SX(sx + sw), gy1, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (!g_pick_active && g_overlay_fn) {
+        g_overlay_fn(ww, wh);
+        if (g_dump) dump_window("overlay", ww, wh); /* --dump-frames: the overlay too, twice a second */
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        SDL_GL_SwapWindow(g_window);
+        return;
+    }
     draw_picker(ww, wh);
     if (g_dump) { /* --dump-frames: the picker too, now and then */
         static Uint32 last;
@@ -1544,7 +1667,9 @@ static void present_picker(void) {
             uint8_t *pix = malloc((size_t)ww * wh * 4);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
             glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, pix); /* bottom-up rows, as write_bmp takes */
-            write_bmp("build/GF7E01/frames/picker.bmp", pix, ww, wh);
+            char path[256];
+            snprintf(path, sizeof path, "%s/picker.bmp", frames_dir());
+            write_bmp(path, pix, ww, wh);
             free(pix);
         }
     }
@@ -1611,11 +1736,21 @@ static int render_thread(void *arg) {
     printf("[video] OpenGL renderer ready\n");
     shader_cache_open();
     if (g_dump) {
+        if (getenv("SFA_FRAMES_DIR")) {
+            char cmd[300];
 #ifdef _WIN32
-        system("if not exist build\\GF7E01\\frames mkdir build\\GF7E01\\frames");
+            snprintf(cmd, sizeof cmd, "mkdir \"%s\" 2>nul", frames_dir());
 #else
-        system("mkdir -p build/GF7E01/frames");
+            snprintf(cmd, sizeof cmd, "mkdir -p '%s'", frames_dir());
 #endif
+            system(cmd);
+        } else {
+#ifdef _WIN32
+            system("if not exist build\\GF7E01\\frames mkdir build\\GF7E01\\frames");
+#else
+            system("mkdir -p build/GF7E01/frames");
+#endif
+        }
     }
 
     /* Controllers start on this thread, which reads the events: on Windows, Xbox controllers' input
@@ -1632,6 +1767,10 @@ static int render_thread(void *arg) {
                       (e.key.keysym.sym == SDLK_RETURN && (e.key.keysym.mod & KMOD_ALT)))) {
                 g_fullscreen = !g_fullscreen; /* F11 or Alt+Enter: toggle fullscreen */
                 SDL_SetWindowFullscreen(g_window, g_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+            } else if (e.type == SDL_TEXTINPUT && g_text_on) {
+                typed_add(e.text.text);
+            } else if (e.type == SDL_KEYDOWN && g_text_on && e.key.keysym.sym == SDLK_BACKSPACE) {
+                typed_add("\b");
             } else if (e.type == SDL_JOYDEVICEADDED) {
                 input_generic_mapping(e.jdevice.which);
             } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
@@ -1648,7 +1787,7 @@ static int render_thread(void *arg) {
         g_pending_frame = NULL;
         SDL_CondBroadcast(g_done_cond); /* a waiting copy segment may queue now */
         SDL_UnlockMutex(g_qlock);
-        if (!f && g_pick_active) present_picker();
+        if (!f && (g_pick_active || g_overlay_fn)) present_picker();
         if (f) {
             uint64_t t0 = g_prof_render ? rt_timebase() : 0;
             render(f);

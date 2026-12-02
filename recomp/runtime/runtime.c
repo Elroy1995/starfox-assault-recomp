@@ -285,7 +285,46 @@ void rt_watch_hit(uint32_t addr, uint32_t value, int size) {
     for (uint32_t i = 4; i >= 1; i--) printf(" %s", rt_func_name(g_trace_ring[(g_trace_pos - i) & (RT_TRACE_RING - 1)]));
     printf("\n");
 }
+/* Read watchpoint: SFA_WATCH_READ=<hex address>:<hex length>; each new reader (function and its callers) once,
+ * during a VS match (game state 22) only. */
+uint32_t g_rwatch_lo = 0xFFFFFFFFu, g_rwatch_len = 0;
+void rt_rwatch_hit(uint32_t addr, int size) {
+    extern uint32_t g_game_state;
+    if (g_game_state != 22) return;
+    Ctx *c = rt_current_ctx();
+    if (!c) return;
+    uint32_t cur = g_trace_ring[(g_trace_pos - 1) & (RT_TRACE_RING - 1)];
+    static uint32_t seen[256][2];
+    static int nseen, reset_done;
+    static double reset_at = -2;
+    if (reset_at == -2) reset_at = getenv("SFA_WATCH_READ_RESET") ? atof(getenv("SFA_WATCH_READ_RESET")) : -1;
+    extern int g_rwatch_reset;
+    if (g_rwatch_reset == 1) { g_rwatch_reset = 2; reset_at = 0; }
+    if (!reset_done && reset_at >= 0 && rt_timebase() / 40500000.0 >= reset_at) {
+        reset_done = 1;
+        nseen = 0;
+        printf("[rwatch] --- list cleared at %.1f s ---\n", rt_timebase() / 40500000.0);
+    }
+    for (int i = 0; i < nseen; i++) if (seen[i][0] == cur && seen[i][1] == c->lr) return;
+    if (nseen < 256) { seen[nseen][0] = cur; seen[nseen][1] = c->lr; nseen++; } else return;
+    printf("[rwatch] read%d %08X in %s (lr %08X %s)", size * 8, addr, rt_func_name(cur), c->lr, rt_func_containing(c->lr));
+    for (uint32_t sp = c->r[1], k = 0; k < 8 && sp && ppc_is_ram(sp); k++) {
+        uint32_t next = rd32(sp);
+        if (!ppc_is_ram(next) || next <= sp) break;
+        printf(" < %s", rt_func_containing(rd32(next + 4)));
+        sp = next;
+    }
+    printf("\n");
+    fflush(stdout);
+}
 static void watch_init(void) {
+    const char *r = getenv("SFA_WATCH_READ");
+    unsigned rlo, rlen;
+    if (r && sscanf(r, "%x:%x", &rlo, &rlen) == 2) {
+        g_rwatch_lo = rlo & 0x01FFFFFFu;
+        g_rwatch_len = rlen;
+        printf("[watch] watching reads of %08X-%08X\n", rlo, rlo + rlen - 1);
+    }
     const char *w = getenv("SFA_WATCH");
     if (!w) return;
     unsigned lo, len;
@@ -1137,6 +1176,8 @@ static void usage(void) {
            "  --selftest            check the recompiled code and exit\n");
 }
 
+const char *g_boot_root;
+
 int main(int argc, char **argv) {
     updater_init(argc, argv); /* the program's folder; removes files a previous update set aside */
     const char *root = NULL, *sdk_log = "build/GF7E01/sdk_trace.txt";
@@ -1195,6 +1236,7 @@ int main(int argc, char **argv) {
     if (!g_lc) rt_fatal("out of memory");
     watch_init();
     count_init();
+    g_boot_root = root; /* online.c restarts the game with it */
     rt_boot_setup(root);
     printf("[recomp] version %s; %u guest functions linked\n", updater_version(), g_func_count);
     if (run_selftest) return selftest();

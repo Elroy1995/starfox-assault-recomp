@@ -1,0 +1,58 @@
+Putting the online room server on Oracle Cloud (Always Free)
+=============================================================
+
+Once done, the room server runs around the clock and players anywhere can use Online in the game.
+It takes about 20-30 minutes, once. Oracle's pages change now and then: if a button has another name,
+look for the nearest match.
+
+1. Make the account
+-------------------
+- Go to https://www.oracle.com/cloud/free/ and choose "Start for free".
+- Pick a Home Region near the players (for example the closest US region). It can't be changed later,
+  and free servers can only be made in it.
+- Oracle asks for a card to check you're a real person. Free ("Always Free") resources aren't charged
+  as long as the account isn't upgraded to Pay As You Go.
+
+2. Make the server
+------------------
+- In the Oracle Cloud console: menu > Compute > Instances > Create instance.
+- Name: sfa-rooms (anything works).
+- Image: Canonical Ubuntu (the newest, e.g. 24.04). Shape: VM.Standard.E2.1.Micro, marked
+  "Always Free-eligible". (An Ampere A1 shape also works if Micro isn't available.)
+- Networking: keep the new virtual cloud network it offers, with "Assign a public IPv4 address" on.
+- SSH keys: "Generate a key pair for me", and download the private key (a .key file). Keep it safe:
+  it's the only way in. Put it in your user folder, e.g. C:\Users\<you>\.ssh\sfa-rooms.key
+- Create. When it's Running, its page shows its Public IP address: write it down.
+
+3. Open the port in Oracle's network
+------------------------------------
+- On the instance's page, open its subnet (under Primary VNIC), then its Security List
+  (Default Security List for ...).
+- Add Ingress Rules: Source CIDR 0.0.0.0/0, IP Protocol TCP, Destination Port Range 47821.
+  Description: SFA rooms. Save.
+
+4. Install the room server (from your PC, in PowerShell)
+---------------------------------------------------------
+Replace 1.2.3.4 with the server's Public IP and the key path with yours.
+
+    scp -i $HOME\.ssh\sfa-rooms.key room_server.py setup-server.sh ubuntu@1.2.3.4:
+    ssh -i $HOME\.ssh\sfa-rooms.key ubuntu@1.2.3.4 "sudo sh setup-server.sh"
+
+(Run them in this server folder. The first time, ssh asks whether to trust the server: type yes.
+If ssh says the key's permissions are too open, right-click the .key file > Properties > Security
+and leave only your own user with access.)
+
+It ends with "The room server is running on port 47821".
+
+5. Use it
+---------
+In the game: VS Mode > Number of Players > Online > Room server, enter the Public IP. Every player
+enters the same address. (A later build will have it built in, so nobody has to type it.)
+
+Looking after it
+----------------
+- Its log:            ssh -i ... ubuntu@1.2.3.4 "sudo journalctl -u sfa-rooms -n 100"
+- Update the server:  copy the new room_server.py over (scp as above) and run setup-server.sh again.
+- Oracle may stop a free server it thinks is idle (little CPU use for a week); it emails first. If it
+  happens, start it again on its page in the console: the room server starts with it. The Public IP
+  stays the same while the instance exists.

@@ -72,19 +72,30 @@ PPC_INLINE int ppc_is_ram(uint32_t a) {
 }
 PPC_INLINE uint8_t *ppc_ram(uint32_t a) { return g_mem + (a & 0x01FFFFFFu); }
 
+/* Debug builds (-DRT_WATCH): also report reads of the range set by SFA_WATCH_READ=<hex addr>:<hex len>. */
+#ifdef RT_WATCH
+extern uint32_t g_rwatch_lo, g_rwatch_len;
+void rt_rwatch_hit(uint32_t addr, int size);
+#define RT_RWATCH_CHECK(a, n) do { if (PPC_UNLIKELY(((a) & 0x01FFFFFFu) - g_rwatch_lo < g_rwatch_len)) rt_rwatch_hit((a), (n)); } while (0)
+#else
+#define RT_RWATCH_CHECK(a, n) ((void)0)
+#endif
 PPC_INLINE uint8_t rd8(uint32_t a) {
     if (PPC_UNLIKELY(!ppc_is_ram(a))) return (uint8_t)rt_slow_read(a, 1);
+    RT_RWATCH_CHECK(a, 1);
     return *ppc_ram(a);
 }
 PPC_INLINE uint16_t rd16(uint32_t a) {
     uint16_t v;
     if (PPC_UNLIKELY(!ppc_is_ram(a))) return (uint16_t)rt_slow_read(a, 2);
+    RT_RWATCH_CHECK(a, 2);
     memcpy(&v, ppc_ram(a), 2);
     return bswap16(v);
 }
 PPC_INLINE uint32_t rd32(uint32_t a) {
     uint32_t v;
     if (PPC_UNLIKELY(!ppc_is_ram(a))) return rt_slow_read(a, 4);
+    RT_RWATCH_CHECK(a, 4);
     memcpy(&v, ppc_ram(a), 4);
     return bswap32(v);
 }

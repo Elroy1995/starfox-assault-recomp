@@ -133,3 +133,11 @@ skip fn_8003CA20
 # fn_80174E28: called at the end of fn_801803D0 (the 3D projection) right after the library's cull planes are
 # built; hle.c turns them outwards a little, so big models' parts aren't dropped while still on screen.
 entry fn_80174E28
+# The Online row on the VS "Number of Players" screen (online.c): fn_800A1160(id, x, y) draws a menu picture
+# (the row highlight); fn_800A8774 draws a menu text (the row's description). Both are skipped while Online is chosen.
+skip fn_800A1160
+skip fn_800A8774
+# fn_801020C8: draws the sniper scope (and its button hints) in a VS view. With one view over the whole screen
+# (bots.c: one person against bots, or netplay) it's drawn with the one-player layout instead of the split
+# screen's, which put it in the middle of the top-left quarter.
+skip fn_801020C8

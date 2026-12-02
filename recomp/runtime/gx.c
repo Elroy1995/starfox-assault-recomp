@@ -27,6 +27,7 @@ static uint32_t bp_mask = 0xFFFFFF;
 static uint8_t tmem_tlut[0x80000]; /* palettes, by TLUT tmem offset */
 
 static GxFrame *g_frame;
+static uint32_t g_sc_at[256], g_sc_val[256], g_sc_nwrites; /* (SFA_FRAME_DEBUG) scissor writes this frame */
 static uint32_t g_frame_number;
 static unsigned long g_stat_draws, g_stat_unknown;
 
@@ -927,10 +928,85 @@ static void gx_drain(void);
 
 /* Adds n vertices to the frame's current batch (or a new one) and returns where they go in f->verts; the
  * caller (the deferred transform) fills them in. */
+/* One view shown (netplay, bots.c): a VS frame draws each player's view in turn, then the HUD. The views all
+ * cover the whole screen there, so they're told apart by order: the game's graphics library starts each one by
+ * writing the scissor twice in a row (no draw between) at the screen's top left corner; the next such pair after
+ * the views starts the HUD, whose part for each view (its reticle and markers) starts 2 draws before the scissor
+ * is written 4 times at one place. (The shadow maps before the views also write it many times in a row, but at
+ * their own corner, 1,1.) Where they all are is noted while the frame is recorded, and once it's complete the
+ * draws and clears of every view but the shown one are marked not to be drawn (view_skips) - only when the
+ * frame has exactly the expected views and HUD, so other screens (the match's intro) show as they are. */
+extern uint32_t g_game_state;
+static volatile int g_view_show = -1, g_view_count; /* set by the game's thread (gx_show_one_view) */
+#define VIEW_MARKS 64
+static int g_view_at[VIEW_MARKS], g_nviews;     /* this frame: batches where a view (then the HUD) starts */
+static int g_part_at[VIEW_MARKS], g_nparts;     /* and where the HUD's parts start */
+static int g_sc_at_last = -1, g_sc_run, g_quad_last = -1000;
+static int g_view_cut; /* a view starts: the next draw starts a new batch */
+void gx_show_one_view(int index, int count) {
+    g_view_show = index;
+    g_view_count = count;
+}
+static void view_note_scissor(uint32_t v) {
+    if (g_view_show < 0 || g_game_state != 22) return; /* (only in a match: menus draw differently) */
+    int nb = g_frame ? (int)g_frame->nbatches : 0;
+    if (nb == g_sc_at_last) g_sc_run++;
+    else { g_sc_at_last = nb; g_sc_run = 1; }
+    if (g_nviews <= g_view_count) { /* the views, then the HUD's start */
+        int corner = (v & 0x7FF) == 342 && (v >> 12 & 0x7FF) == 342; /* 0,0 (+342) */
+        if (g_sc_run == 2 && corner && g_nviews < VIEW_MARKS) {
+            g_view_at[g_nviews++] = nb;
+            g_view_cut = 1; /* the view's first draw starts a batch */
+        }
+    } else if (g_sc_run == 4) { /* the HUD */
+        if (nb - g_quad_last > 4 && g_nparts < VIEW_MARKS) g_part_at[g_nparts++] = nb - 2 < 0 ? 0 : nb - 2;
+        g_quad_last = nb;
+    }
+}
+static void view_skips(GxFrame *f) {
+    static int dbg = -1, dbg_n, seen_ok, n_frames, n_bad, n_parts;
+    if (dbg < 0) dbg = getenv("SFA_NET_SOLO_DEBUG") != NULL;
+    int show = g_view_show, count = g_view_count, ok = show >= 0 && g_nviews == count + 1;
+    if (dbg && show >= 0 && g_game_state == 22 && (seen_ok += ok && g_nparts == count) > 0) {
+        n_frames++;
+        n_bad += !ok;
+        n_parts += ok && g_nparts != count;
+        if (g_frame_number % 600 == 0)
+            printf("[solo] by frame %u: %d frames in the match, %d with other views (all shown), %d with %s HUD parts\n",
+                   g_frame_number, n_frames, n_bad, n_parts, "other");
+    }
+    if (dbg && show >= 0 && g_game_state == 22 && dbg_n < 40 && seen_ok > 0 && (!ok || g_nparts != count)) {
+        dbg_n++;
+        printf("[solo] frame %u: %d view starts (want %d), %d HUD parts, showing view %d%s\n", g_frame_number, g_nviews,
+               count + 1, g_nparts, show + 1, ok ? "" : ": all shown");
+        printf("[solo]   of %u batches; views at", f->nbatches);
+        for (int k = 0; k < g_nviews; k++) printf(" %d", g_view_at[k]);
+        printf("; parts at");
+        for (int k = 0; k < g_nparts; k++) printf(" %d", g_part_at[k]);
+        printf("\n");
+    }
+    if (!ok) return;
+    for (int v = 0; v < count; v++) {
+        if (v == show) continue;
+        uint32_t a = (uint32_t)g_view_at[v], b = (uint32_t)g_view_at[v + 1];
+        for (uint32_t k = a; k < b && k < f->nbatches; k++) f->batches[k].skip = 1;
+        for (uint32_t k = 0; k < f->nclears; k++)
+            if (f->clears[k].at_batch >= a && f->clears[k].at_batch < b) f->clears[k].skip = 1;
+    }
+    /* HUD parts: only when there's one per view (a moment after a player is defeated one can be missing, and
+     * then which is which isn't known: all are shown) */
+    for (int p = 0; g_nparts == count && p < count; p++) {
+        if (p == show) continue;
+        uint32_t a = (uint32_t)g_part_at[p], b = p + 1 < g_nparts ? (uint32_t)g_part_at[p + 1] : f->nbatches;
+        for (uint32_t k = a; k < b && k < f->nbatches; k++) f->batches[k].skip = 1;
+        for (uint32_t k = 0; k < f->nclears; k++)
+            if (f->clears[k].at_batch >= a && f->clears[k].at_batch < b) f->clears[k].skip = 1;
+    }
+}
 static uint32_t emit(GxPrimKind kind, const GxState *st, uint32_t serial, uint32_t n) {
     GxFrame *f = frame();
     GxBatch *last = f->nbatches ? &f->batches[f->nbatches - 1] : NULL;
-    int same = last && last->kind == kind && last->first + last->count == f->nverts &&
+    int same = last && last->kind == kind && last->first + last->count == f->nverts && !g_view_cut &&
                !(f->nclears && f->clears[f->nclears - 1].at_batch == f->nbatches) &&
                (last->serial == serial || !memcmp(&last->state, st, sizeof *st));
     if (!same) {
@@ -938,10 +1014,12 @@ static uint32_t emit(GxPrimKind kind, const GxState *st, uint32_t serial, uint32
         last = &f->batches[f->nbatches++];
         last->state = *st;
         last->kind = kind;
+        last->skip = 0;
         last->first = f->nverts;
         last->count = 0;
     }
     last->serial = serial;
+    g_view_cut = 0;
     if (f->nverts + n > f->cap_verts) {
         gx_drain(); /* the workers write into f->verts: let them finish before it moves */
         while (f->nverts + n > f->cap_verts) f->cap_verts = f->cap_verts ? f->cap_verts * 2 : 4096;
@@ -1560,6 +1638,44 @@ static void efb_copy(uint32_t v) {
                        v0->c0[0], v0->c0[1], v0->c0[2], v0->c0[3], v0->x / v0->w, v0->y / v0->w, v0->w, v0->uv[0][0], v0->uv[0][1]);
             }
         }
+        {
+            static int dbg = -1, shown;
+            if (dbg < 0) dbg = getenv("SFA_FRAME_DEBUG") != NULL;
+            extern uint32_t g_game_state;
+            if (dbg && g_game_state == 22 && shown < 6 && g_frame_number % 200 == 0) {
+                shown++;
+                printf("[frame] %u batches, %u clears, %u copies\n", f->nbatches, f->nclears, f->nefb_copies);
+                for (uint32_t k = 0; k < f->nclears; k++)
+                    printf("[frame]   clear at batch %u: color %d depth %d (%.2f %.2f %.2f %.2f) scissor %u,%u-%u,%u\n",
+                           f->clears[k].at_batch, f->clears[k].clear_color, f->clears[k].clear_depth, f->clears[k].color[0],
+                           f->clears[k].color[1], f->clears[k].color[2], f->clears[k].color[3],
+                           f->clears[k].at_batch < f->nbatches ? f->batches[f->clears[k].at_batch].state.scissor[0] : 0,
+                           f->clears[k].at_batch < f->nbatches ? f->batches[f->clears[k].at_batch].state.scissor[1] : 0,
+                           f->clears[k].at_batch < f->nbatches ? f->batches[f->clears[k].at_batch].state.scissor[2] : 0,
+                           f->clears[k].at_batch < f->nbatches ? f->batches[f->clears[k].at_batch].state.scissor[3] : 0);
+                for (uint32_t k = 0; k < f->nefb_copies; k++)
+                    printf("[frame]   copy at batch %u: %u,%u %ux%u\n", f->efb_copies[k].at_batch, f->efb_copies[k].x,
+                           f->efb_copies[k].y, f->efb_copies[k].w, f->efb_copies[k].h);
+                for (uint32_t k = 0; k < g_sc_nwrites; k++)
+                    printf("[frame]   scissor write at batch %u: %06X\n", g_sc_at[k], g_sc_val[k]);
+                uint16_t last[4] = {0xFFFF, 0, 0, 0};
+                for (uint32_t k = 0; k < f->nbatches; k++) {
+                    const uint16_t *sc = f->batches[k].state.scissor;
+                    if (memcmp(sc, last, sizeof last)) {
+                        printf("[frame]   batch %u: scissor %u,%u-%u,%u\n", k, sc[0], sc[1], sc[2], sc[3]);
+                        memcpy(last, sc, sizeof last);
+                    }
+                }
+                fflush(stdout);
+            }
+        }
+        g_sc_nwrites = 0;
+        view_skips(f);
+        g_nviews = g_nparts = 0; /* the next frame's views */
+        g_sc_at_last = -1;
+        g_sc_run = 0;
+        g_quad_last = -1000;
+        g_view_cut = 0;
         upscale_collect(f);
         g_frame = NULL;
         g_frame_number++;
@@ -1573,6 +1689,7 @@ static void efb_copy(uint32_t v) {
         uint32_t ar = bp[0x4F], gb = bp[0x50];
         cl->at_batch = f->nbatches;
         cl->seq = f->nevents++;
+        cl->skip = 0;
         cl->color[0] = (ar & 255) / 255.f; cl->color[1] = ((gb >> 8) & 255) / 255.f;
         cl->color[2] = (gb & 255) / 255.f; cl->color[3] = ((ar >> 8) & 255) / 255.f;
         cl->depth = (bp[0x51] & 0xFFFFFF) / 16777215.f;
@@ -1592,6 +1709,11 @@ static void bp_write(uint32_t word) {
     if (bp[reg] != old || reg == 0x52 || (reg >= 0x63 && reg <= 0x67) || (reg >= 0xE0 && reg <= 0xE7))
         g_state_valid = 0;
     bp_mask = 0xFFFFFF;
+    if (reg == 0x20 && g_sc_nwrites < 256) { /* (SFA_FRAME_DEBUG) where in the frame the scissor is set */
+        g_sc_at[g_sc_nwrites] = g_frame ? g_frame->nbatches : 0;
+        g_sc_val[g_sc_nwrites++] = bp[0x20];
+    }
+    if (reg == 0x20) view_note_scissor(bp[0x20]);
     switch (reg) {
     case 0xE0: case 0xE1: case 0xE2: case 0xE3: case 0xE4: case 0xE5: case 0xE6: case 0xE7:
         tev_color_write(reg, val);

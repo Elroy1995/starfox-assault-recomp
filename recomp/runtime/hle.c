@@ -248,6 +248,7 @@ HLE(PADRead) {
             last[port] = now;
         }
     }
+    { extern void online_pads(uint32_t status); online_pads(status); } /* online.c: the menu's Online row */
     netplay_test_pads(status);
     { extern void netplay_pads(uint32_t status); netplay_pads(status); } /* netplay.c: the players' inputs */
     netplay_test_after();
@@ -1031,6 +1032,8 @@ void rt_hook_80159B4C(Ctx *c) {
  * views elsewhere keep theirs. SFA_WIDE_CAMERA=0 (testing): the game's own 4:3 camera. */
 static int wide_view(uint32_t cam) {
     if (!ppc_is_ram(cam)) return 0;
+    extern int g_net_solo;
+    if (g_net_solo && g_game_state == 22) return 1; /* netplay, a view each: every view alike (bots.c) */
     float w = u2f(rd32(cam + 0x18));
     return w >= 632.0f || (g_game_state == 22 && w >= 300.0f);
 }

@@ -43,6 +43,7 @@ typedef SOCKET sock_t;
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 typedef int sock_t;
 #define BAD_SOCK (-1)
@@ -57,6 +58,7 @@ enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_SETTINGS = 3, MSG_FILE = 4, MSG_START = 
 
 int g_netplay;           /* 1 while a netplay session runs */
 static int g_host, g_me, g_players, g_delay = 3;
+static int g_relay; /* 1: playing through the room server (g_peer[0] is it, for the room's host too) */
 static sock_t g_peer[4] = {BAD_SOCK, BAD_SOCK, BAD_SOCK, BAD_SOCK}; /* host: by port; joiner: [0] = host */
 static uint8_t g_in[RING][4][12];
 static uint32_t g_have[RING][4]; /* frame number + 1 when g_in holds that frame's input */
@@ -66,6 +68,8 @@ static uint64_t g_hash_mine[HSLOTS], g_hash_theirs[HSLOTS][4];
 static uint32_t g_hash_frame[HSLOTS], g_theirs_frame[HSLOTS][4]; /* frame + 1 */
 static unsigned g_desyncs;
 static int g_net_fps60 = -1; /* a joining player: the host's 60 fps setting */
+static int g_net_wide = -1;  /* and its 16:9 setting (widescreen widens the game's own camera, so all must match) */
+extern int g_widescreen;
 
 /* connecting, for the start screen: 0 idle, 1 under way, 2 connected (start the game), -1 failed */
 static SDL_mutex *g_ns_lock;
@@ -245,6 +249,33 @@ int netplay_local_addresses(char *out, size_t n) {
 
 extern int launcher_fps60(void);
 
+/* the host's settings, memory card saves and the start, to one joiner (slot: the port it plays) */
+static int send_setup(sock_t s, int fps60, int players, int slot) {
+    char names[16][260];
+    int nf = list_card_files(names, 16);
+    uint8_t set[8] = {(uint8_t)(fps60 > 0), (uint8_t)g_delay, (uint8_t)players, (uint8_t)slot, (uint8_t)(g_widescreen != 0)};
+    if (send_msg(s, MSG_SETTINGS, set, sizeof set) < 0) return -1;
+    for (int i = 0; i < nf; i++) {
+        char path[600];
+        snprintf(path, sizeof path, "user/GF7E01/card_a/%s", names[i]);
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        uint32_t nl = (uint32_t)strlen(names[i]);
+        uint8_t *body = malloc(4 + nl + (size_t)(sz > 0 ? sz : 0));
+        put32(body, nl);
+        memcpy(body + 4, names[i], nl);
+        size_t got = sz > 0 ? fread(body + 4 + nl, 1, (size_t)sz, f) : 0;
+        fclose(f);
+        int bad = send_msg(s, MSG_FILE, body, 4 + nl + (uint32_t)got) < 0;
+        free(body);
+        if (bad) return -1;
+    }
+    return send_msg(s, MSG_START, NULL, 0);
+}
+
 static int host_session(int players, int port) {
     sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
     if (ls == BAD_SOCK) { net_fail("socket"); ns_set(-1, "Couldn't open a network connection"); return -1; }
@@ -290,32 +321,8 @@ static int host_session(int players, int port) {
     }
     closesock(ls);
     g_listen = BAD_SOCK;
-    /* settings, saves, start */
-    char names[16][260];
-    int nf = list_card_files(names, 16);
-    for (int p = 1; p < players; p++) {
-        uint8_t set[8] = {(uint8_t)(fps60 > 0), (uint8_t)g_delay, (uint8_t)players, (uint8_t)p};
-        if (send_msg(g_peer[p], MSG_SETTINGS, set, sizeof set) < 0) { ns_set(-1, "Player %d left", p + 1); return -1; }
-        for (int i = 0; i < nf; i++) {
-            char path[600];
-            snprintf(path, sizeof path, "user/GF7E01/card_a/%s", names[i]);
-            FILE *f = fopen(path, "rb");
-            if (!f) continue;
-            fseek(f, 0, SEEK_END);
-            long sz = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            uint32_t nl = (uint32_t)strlen(names[i]);
-            uint8_t *body = malloc(4 + nl + (size_t)(sz > 0 ? sz : 0));
-            put32(body, nl);
-            memcpy(body + 4, names[i], nl);
-            size_t got = sz > 0 ? fread(body + 4 + nl, 1, (size_t)sz, f) : 0;
-            fclose(f);
-            int bad = send_msg(g_peer[p], MSG_FILE, body, 4 + nl + (uint32_t)got) < 0;
-            free(body);
-            if (bad) { ns_set(-1, "Player %d left", p + 1); return -1; }
-        }
-        if (send_msg(g_peer[p], MSG_START, NULL, 0) < 0) { ns_set(-1, "Player %d left", p + 1); return -1; }
-    }
+    for (int p = 1; p < players; p++)
+        if (send_setup(g_peer[p], fps60, players, p) < 0) { ns_set(-1, "Player %d left", p + 1); return -1; }
     g_host = 1;
     g_me = 0;
     g_players = players;
@@ -323,6 +330,7 @@ static int host_session(int players, int port) {
     return 0;
 }
 
+static int recv_setup(sock_t s);
 static int join_session(const char *where) {
     char hostname[256];
     int port = NET_PORT;
@@ -356,6 +364,14 @@ static int join_session(const char *where) {
     if (send_all(s, hello, sizeof hello) < 0) { closesock(s); ns_set(-1, "The host closed the connection"); return -1; }
     g_peer[0] = s;
     ns_set(1, "Connected: waiting for the host to start");
+    if (recv_setup(s) < 0) return -1;
+    g_host = 0;
+    ns_set(2, "Joined as player %d of %d: starting", g_me + 1, g_players);
+    return 0;
+}
+
+/* a joiner: the host's settings and memory card saves, until the start */
+static int recv_setup(sock_t s) {
     const char *dir = "user/netplay/card_a";
     mkdir_one("user");
     mkdir_one("user/netplay");
@@ -370,14 +386,15 @@ static int join_session(const char *where) {
             closesock(s);
             g_peer[0] = BAD_SOCK;
             if (g_cancel) ns_set(0, "Cancelled");
-            else ns_set(-1, "The host closed the connection (another version, or it stopped hosting)");
+            else ns_set(-1, g_relay ? "The room closed before the match started" : "The host closed the connection (another version, or it stopped hosting)");
             return -1;
         }
         if (type == MSG_SETTINGS && len >= 4) {
             g_net_fps60 = b[0];
             g_delay = b[1];
             g_players = b[2];
-            g_me = b[3];
+            if (!g_relay) g_me = b[3]; /* through a room server: the slot it gave */
+            if (len >= 5) g_net_wide = b[4];
         } else if (type == MSG_FILE && len >= 4) {
             uint32_t nl = get32(b);
             if (nl < 200 && 4 + nl <= len) {
@@ -397,8 +414,7 @@ static int join_session(const char *where) {
         free(b);
     }
     g_card_dir_override = dir;
-    g_host = 0;
-    ns_set(2, "Joined as player %d of %d: starting", g_me + 1, g_players);
+    (void)files;
     return 0;
 }
 
@@ -436,9 +452,393 @@ int netplay_join_start(const char *addr) {
     return 0;
 }
 /* stop hosting or joining (the thread notices and ends) */
+static void room_disconnect(void);
 void netplay_cancel(void) {
     g_cancel = 1;
+    room_disconnect();
     if (!g_host && g_peer[0] != BAD_SOCK) { closesock(g_peer[0]); g_peer[0] = BAD_SOCK; }
+}
+
+/* ---- online rooms ------------------------------------------------------------------------------------------
+ * Through the room server (recomp/server/room_server.py): players list public rooms, create one (public, or
+ * private with a code), join by code or Quick Match. When the room's host starts, the server gives each player
+ * its slot (port) and the input delay (from everyone's ping to it) and from then on passes the game's netplay
+ * messages between the room's players: every player, the room's host too, has one connection, to the server
+ * (g_relay), and the room's host sends its settings and memory card saves through it.
+ *
+ * The UI starts it with netplay_room_connect, sends requests with netplay_room_list / _create / _join / _quick /
+ * _kick / _start / _leave and reads netplay_room_get; netplay_status reports 2 when the match is set up, as for
+ * LAN netplay. Testing: SFA_ROOM=create[:<max>] | private[:<max>] | quick | join:<code> | list connects without
+ * any UI, SFA_ROOM_START=<players> makes a room's host start once that many are in, SFA_ROOM_NAME=<name>,
+ * SFA_ROOM_SERVER=<address>[:<port>] (default ROOM_SERVER, port 47821). */
+#ifndef ROOM_SERVER
+#define ROOM_SERVER "" /* set when the project's room server is online */
+#endif
+#define ROOM_PORT 47821
+enum {
+    L_HELLO = 16, L_LIST, L_ROOMS, L_CREATE, L_JOIN, L_QUICK, L_STATE, L_START, L_KICK, L_LEAVE, L_ERROR, L_KICKED,
+    L_STARTED, L_PING, L_PONG, L_WELCOME, L_LAUNCH
+};
+static char g_room_ticket[96]; /* a restarted game: CODE:slot:token, from SFA_ROOM_TICKET */
+
+static SDL_mutex *g_room_lock;
+static sock_t g_room_sock = BAD_SOCK;
+static NetRooms g_rooms; /* what the UI reads */
+static char g_room_name[20] = "Pilot";
+static char g_room_server[128]; /* the menu's address (online.c); else SFA_ROOM_SERVER, else ROOM_SERVER */
+
+static void room_lock(void) {
+    if (!g_room_lock) g_room_lock = SDL_CreateMutex();
+    SDL_LockMutex(g_room_lock);
+}
+static void room_unlock(void) { SDL_UnlockMutex(g_room_lock); }
+
+void netplay_room_get(NetRooms *out) {
+    room_lock();
+    *out = g_rooms;
+    room_unlock();
+}
+
+/* a request to the server; the lock keeps it from mixing with the thread's replies */
+static int room_send(int type, const char *text) {
+    room_lock();
+    int r = g_room_sock == BAD_SOCK ? -1 : send_msg(g_room_sock, type, text, (uint32_t)strlen(text));
+    room_unlock();
+    return r;
+}
+
+/* value of key in "key=value" lines (or space-separated pairs) */
+static int kv_get(const char *text, const char *key, char *out, size_t n) {
+    size_t kl = strlen(key);
+    for (const char *p = text; *p; p++) {
+        if ((p == text || p[-1] == '\n' || p[-1] == ' ') && !strncmp(p, key, kl) && p[kl] == '=') {
+            p += kl + 1;
+            size_t i = 0;
+            while (p[i] && p[i] != '\n' && p[i] != ' ' && i + 1 < n) { out[i] = p[i]; i++; }
+            out[i] = 0;
+            return 1;
+        }
+    }
+    out[0] = 0;
+    return 0;
+}
+static int kv_int(const char *text, const char *key, int def) {
+    char v[32];
+    return kv_get(text, key, v, sizeof v) ? atoi(v) : def;
+}
+
+static void room_got(int type, const char *t) {
+    room_lock();
+    char v[200];
+    if (type == L_WELCOME) {
+        g_rooms.state = 2;
+        if (kv_get(t, "name", v, sizeof v)) snprintf(g_room_name, sizeof g_room_name, "%s", v);
+    } else if (type == L_ROOMS) {
+        g_rooms.nrooms = 0;
+        const char *line = t;
+        while (*line) {
+            const char *end = strchr(line, '\n');
+            size_t L = end ? (size_t)(end - line) : strlen(line);
+            char ln[200];
+            snprintf(ln, sizeof ln, "%.*s", (int)(L < 199 ? L : 199), line);
+            if (!strncmp(ln, "room ", 5) && g_rooms.nrooms < NET_MAX_ROOMS) {
+                NetRoomInfo *ri = &g_rooms.rooms[g_rooms.nrooms++];
+                kv_get(ln, "code", ri->code, sizeof ri->code);
+                kv_get(ln, "host", ri->host, sizeof ri->host);
+                for (char *q = ri->host; *q; q++) if (*q == '_') *q = ' ';
+                ri->players = kv_int(ln, "players", 1);
+                ri->max = kv_int(ln, "max", 4);
+                ri->ping = kv_int(ln, "ping", 0);
+            } else if (!strncmp(ln, "me ", 3)) {
+                g_rooms.my_ping = kv_int(ln, "ping", 0);
+            }
+            line += L + (end ? 1 : 0);
+        }
+        g_rooms.list_serial++;
+    } else if (type == L_STATE) {
+        g_rooms.state = 3;
+        kv_get(t, "code", g_rooms.code, sizeof g_rooms.code);
+        g_rooms.pub = kv_int(t, "public", 1);
+        g_rooms.max = kv_int(t, "max", 4);
+        g_rooms.slot = kv_int(t, "slot", 0);
+        kv_get(t, "names", v, sizeof v);
+        g_rooms.n = 0;
+        for (char *tok = strtok(v, ","); tok && g_rooms.n < 4; tok = strtok(NULL, ","))
+            snprintf(g_rooms.names[g_rooms.n++], sizeof g_rooms.names[0], "%s", tok);
+        kv_get(t, "pings", v, sizeof v);
+        int i = 0;
+        for (char *tok = strtok(v, ","); tok && i < 4; tok = strtok(NULL, ",")) g_rooms.pings[i++] = atoi(tok);
+        printf("[rooms] room %s (%s): %d of %d, you're player %d\n", g_rooms.code, g_rooms.pub ? "public" : "private",
+               g_rooms.n, g_rooms.max, g_rooms.slot + 1);
+    } else if (type == L_ERROR || type == L_KICKED) {
+        if (type == L_KICKED) {
+            snprintf(g_rooms.error, sizeof g_rooms.error, "The host removed you from the room");
+            g_rooms.state = 2;
+        } else {
+            v[0] = 0;
+            const char *p = strstr(t, "text="); /* the whole line: it has spaces */
+            if (p) { p += 5; size_t L = strcspn(p, "\n"); snprintf(v, sizeof v, "%.*s", (int)(L < 199 ? L : 199), p); }
+            snprintf(g_rooms.error, sizeof g_rooms.error, "%s", v);
+        }
+        g_rooms.error_serial++;
+        printf("[rooms] %s\n", g_rooms.error);
+    }
+    room_unlock();
+    fflush(stdout);
+}
+
+/* connect, giving up after `seconds` (a wrong address on the network otherwise takes ~20 s to fail) */
+static int connect_timeout(sock_t s, const struct sockaddr *a, int alen, int seconds) {
+#ifdef _WIN32
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, fl | O_NONBLOCK);
+#endif
+    int r = connect(s, a, alen);
+    if (r < 0) {
+#ifdef _WIN32
+        int pending = WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+        int pending = errno == EINPROGRESS;
+#endif
+        if (!pending) return -1;
+        fd_set w, e;
+        FD_ZERO(&w);
+        FD_SET(s, &w);
+        FD_ZERO(&e);
+        FD_SET(s, &e);
+        struct timeval tv = {seconds, 0};
+        if (select((int)s + 1, NULL, &w, &e, &tv) <= 0 || FD_ISSET(s, &e)) return -1;
+        int err = 0;
+        socklen_t el = sizeof err;
+        getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &el);
+        if (err) return -1;
+    }
+#ifdef _WIN32
+    nb = 0;
+    ioctlsocket(s, FIONBIO, &nb);
+#else
+    fcntl(s, F_SETFL, fl);
+#endif
+    return 0;
+}
+
+static volatile int g_room_gen; /* bumped by each connect: an older connection's thread leaves the state alone */
+static int SDLCALL room_thread(void *arg) {
+    int gen = (int)(intptr_t)arg;
+    char addr[256];
+    const char *e = getenv("SFA_ROOM_SERVER");
+    room_lock();
+    snprintf(addr, sizeof addr, "%s", g_room_server[0] ? g_room_server : e && *e ? e : ROOM_SERVER);
+    room_unlock();
+    if (!addr[0]) { ns_set(-1, "No room server is set up yet"); room_lock(); g_rooms.state = -1; room_unlock(); return 0; }
+    int port = ROOM_PORT;
+    char *colon = strrchr(addr, ':');
+    if (colon) { port = atoi(colon + 1); *colon = 0; }
+    ns_set(1, "Connecting to the room server");
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char ps[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    sock_t s = BAD_SOCK;
+    if (!getaddrinfo(addr, ps, &hints, &res) && res) {
+        s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s != BAD_SOCK && connect_timeout(s, res->ai_addr, (int)res->ai_addrlen, 5) < 0) { closesock(s); s = BAD_SOCK; }
+        freeaddrinfo(res);
+    }
+    if (s == BAD_SOCK) {
+        if (gen != g_room_gen) return 0;
+        room_lock();
+        g_rooms.state = -1;
+        room_unlock();
+        if (!g_cancel) ns_set(-1, "Couldn't reach the room server: is it running, and the address right?");
+        return 0;
+    }
+    tune(s);
+    room_lock();
+    int mine = gen == g_room_gen;
+    if (mine) g_room_sock = s;
+    room_unlock();
+    if (!mine) { closesock(s); return 0; }
+    char hello[320];
+    snprintf(hello, sizeof hello, "version=%s\nname=%s\n%s%s%s", SFA_VERSION, g_room_name,
+             g_room_ticket[0] ? "ticket=" : "", g_room_ticket, g_room_ticket[0] ? "\n" : "");
+    room_send(L_HELLO, hello);
+    for (;;) {
+        int type;
+        uint32_t len;
+        uint8_t *b = recv_msg(s, &type, &len);
+        if (!b) {
+            room_lock();
+            if (gen != g_room_gen) { room_unlock(); closesock(s); return 0; } /* replaced by a newer connection */
+            if (g_room_sock != BAD_SOCK) closesock(g_room_sock);
+            g_room_sock = BAD_SOCK;
+            g_rooms.state = -1;
+            room_unlock();
+            if (g_cancel) ns_set(0, "Cancelled");
+            else ns_set(-1, "Lost the connection to the room server");
+            return 0;
+        }
+        char *t = malloc(len + 1);
+        memcpy(t, b, len);
+        t[len] = 0;
+        free(b);
+        if (type == L_PING) {
+            room_send(L_PONG, "");
+        } else if (type == L_LAUNCH) {
+            /* started from the game's menu: the game restarts with this ticket (online.c) */
+            room_lock();
+            kv_get(t, "ticket", g_rooms.ticket, sizeof g_rooms.ticket);
+            g_rooms.state = 5;
+            room_unlock();
+            free(t);
+            ns_set(1, "Starting the match");
+            return 0; /* the connection stays open until the game restarts */
+        } else if (type == L_STARTED) {
+            int slot = kv_int(t, "slot", 0), players = kv_int(t, "players", 2), delay = kv_int(t, "delay", 4);
+            free(t);
+            room_lock();
+            g_room_sock = BAD_SOCK; /* the match's connection from here on */
+            g_rooms.state = 4;
+            room_unlock();
+            g_relay = 1;
+            g_peer[0] = s;
+            g_me = slot;
+            g_players = players;
+            if (getenv("SFA_NETPLAY_DELAY")) delay = atoi(getenv("SFA_NETPLAY_DELAY")); /* (testing; every player sets it) */
+            g_delay = delay < 1 ? 1 : delay > 30 ? 30 : delay;
+            if (slot == 0) {
+                ns_set(1, "Starting: sending the match settings");
+                if (send_setup(s, launcher_fps60(), players, 0) < 0) { ns_set(-1, "Lost the connection to the room server"); return 0; }
+                g_host = 1;
+            } else {
+                ns_set(1, "Starting: getting the host's settings");
+                if (recv_setup(s) < 0) return 0;
+                g_host = 0;
+            }
+            ns_set(2, "Starting: you're player %d of %d (input delay %d frames)", g_me + 1, g_players, g_delay);
+            return 0;
+        } else {
+            room_got(type, t);
+            if (type == L_ERROR && g_room_ticket[0]) {
+                free(t);
+                room_disconnect();
+                ns_set(-1, "%s", g_rooms.error);
+                return 0;
+            }
+            if (type == L_STATE || type == L_WELCOME) ns_set(1, "%s", g_rooms.state == 3 ? "In a room" : "Connected");
+        }
+        free(t);
+    }
+}
+
+int netplay_room_connect(const char *name) {
+    if (net_startup() < 0) { ns_set(-1, "Networking isn't available"); return -1; }
+    g_cancel = 0;
+    room_lock();
+    memset(&g_rooms, 0, sizeof g_rooms);
+    g_rooms.state = 1;
+    if (name && *name) snprintf(g_room_name, sizeof g_room_name, "%s", name);
+    int gen = ++g_room_gen;
+    room_unlock();
+    ns_set(1, "Connecting to the room server");
+    SDL_Thread *t = SDL_CreateThread(room_thread, "rooms", (void *)(intptr_t)gen);
+    if (!t) { ns_set(-1, "Couldn't start connecting"); return -1; }
+    SDL_DetachThread(t);
+    return 0;
+}
+static void room_clear_error(void) { room_lock(); g_rooms.error[0] = 0; room_unlock(); }
+int netplay_room_list(void) { return room_send(L_LIST, ""); }
+int netplay_room_create(int public_room, int max_players) {
+    char t[64];
+    snprintf(t, sizeof t, "public=%d\nmax=%d\n", public_room ? 1 : 0, max_players);
+    room_clear_error();
+    return room_send(L_CREATE, t);
+}
+int netplay_room_join(const char *code) {
+    char t[64];
+    snprintf(t, sizeof t, "code=%.16s\n", code);
+    room_clear_error();
+    return room_send(L_JOIN, t);
+}
+int netplay_room_quick(void) { room_clear_error(); return room_send(L_QUICK, ""); }
+int netplay_room_kick(int slot) {
+    char t[32];
+    snprintf(t, sizeof t, "slot=%d\n", slot);
+    return room_send(L_KICK, t);
+}
+int netplay_room_start(int restart) {
+    char t[48];
+    snprintf(t, sizeof t, "fps60=%d\nlaunch=%d\n", launcher_fps60() > 0, restart ? 1 : 0);
+    room_clear_error();
+    return room_send(L_START, t);
+}
+int netplay_room_leave(void) {
+    room_lock();
+    if (g_rooms.state == 3) g_rooms.state = 2;
+    g_rooms.code[0] = 0;
+    room_unlock();
+    return room_send(L_LEAVE, "");
+}
+static void room_disconnect(void) {
+    room_lock();
+    if (g_room_sock != BAD_SOCK) closesock(g_room_sock); /* the thread notices and ends */
+    g_room_sock = BAD_SOCK;
+    room_unlock();
+}
+
+/* SFA_ROOM (testing): connect, do the asked thing, and wait for the match to start */
+static int room_env_start(const char *r) {
+    const char *nm = getenv("SFA_ROOM_NAME");
+    if (!strcmp(r, "ticket")) { /* a game restarted to start a match (online.c): just wait for the others */
+        const char *tk = getenv("SFA_ROOM_TICKET");
+        snprintf(g_room_ticket, sizeof g_room_ticket, "%s", tk ? tk : "");
+        if (netplay_room_connect(nm) < 0) return -1;
+        while (g_ns_state == 1) rt_sleep_us(20000);
+        return g_ns_state == 2 ? 0 : -1;
+    }
+    if (netplay_room_connect(nm) < 0) return -1;
+    int want = getenv("SFA_ROOM_START") ? atoi(getenv("SFA_ROOM_START")) : 0;
+    int done = 0, started = 0;
+    unsigned listed = 0;
+    for (;;) {
+        NetRooms nr;
+        netplay_room_get(&nr);
+        if (g_ns_state == 2) return 0;
+        if (g_ns_state == -1 || nr.state == -1) return -1;
+        if (nr.state >= 2 && !done) {
+            done = 1;
+            if (!strncmp(r, "create", 6) || !strncmp(r, "private", 7)) {
+                const char *c = strchr(r, ':');
+                netplay_room_create(r[0] == 'c', c ? atoi(c + 1) : 4);
+            } else if (!strncmp(r, "join:", 5)) {
+                netplay_room_join(r + 5);
+            } else if (!strcmp(r, "quick")) {
+                netplay_room_quick();
+            } else if (!strcmp(r, "list")) {
+                netplay_room_list();
+                done = 2;
+            }
+        }
+        if (done == 2 && nr.list_serial != listed) {
+            listed = nr.list_serial;
+            printf("[rooms] %d open room(s), your ping %d ms\n", nr.nrooms, nr.my_ping);
+            for (int i = 0; i < nr.nrooms; i++)
+                printf("[rooms]   %s  %s  %d/%d  %d ms\n", nr.rooms[i].code, nr.rooms[i].host, nr.rooms[i].players,
+                       nr.rooms[i].max, nr.rooms[i].ping);
+            fflush(stdout);
+            if (nr.nrooms) { netplay_room_join(nr.rooms[0].code); done = 3; }
+            else { rt_sleep_us(1000000); netplay_room_list(); }
+        }
+        if (want && nr.state == 3 && nr.slot == 0 && nr.n >= want && !started) {
+            started = 1;
+            netplay_room_start(0);
+        }
+        rt_sleep_us(20000);
+    }
 }
 
 /* Before the game boots: finishes a session the start screen connected, or (testing) connects one from
@@ -446,9 +846,22 @@ void netplay_cancel(void) {
  * connecting failed. */
 int netplay_init(void) {
     if (g_ns_state != 2) {
-        const char *h = getenv("SFA_NETPLAY_HOST"), *j = getenv("SFA_NETPLAY_JOIN");
-        if (!h && !j) return 0;
-        if (h) {
+        const char *h = getenv("SFA_NETPLAY_HOST"), *j = getenv("SFA_NETPLAY_JOIN"), *r = getenv("SFA_ROOM");
+        if (!h && !j && !r) return 0;
+        if (r) {
+            if (room_env_start(r) < 0) {
+                if (strcmp(r, "ticket")) return -1;
+                char msg[200];
+                netplay_status(msg, sizeof msg);
+                char t[260];
+                snprintf(t, sizeof t, "Online match: %s", msg);
+                video_toast(t);
+                printf("[rooms] couldn't start the online match (%s): playing offline\n", msg);
+                g_relay = 0;
+                g_peer[0] = BAD_SOCK;
+                return 0;
+            }
+        } else if (h) {
             const char *c = strchr(h, ':');
             netplay_host_start(atoi(h));
             (void)c; /* (the port is always NET_PORT from here) */
@@ -459,6 +872,7 @@ int netplay_init(void) {
         if (g_ns_state != 2) return -1;
     }
     if (!g_host && g_net_fps60 >= 0) g_force_60fps = g_net_fps60; /* the host's setting */
+    if (!g_host && g_net_wide >= 0) g_widescreen = g_net_wide;       /* and its aspect */
     g_netplay = 1;
     g_det = 1;
     printf("[netplay] playing as player %d of %d, input delay %d frames\n", g_me + 1, g_players, g_delay);
@@ -480,7 +894,7 @@ static void broadcast_input(uint32_t frame, int port, const uint8_t *pad, int ex
     put32(m, frame);
     m[4] = (uint8_t)port;
     memcpy(m + 5, pad, 12);
-    if (g_host) {
+    if (g_host && !g_relay) {
         for (int p = 1; p < g_players; p++)
             if (p != except && g_peer[p] != BAD_SOCK) send_msg(g_peer[p], MSG_INPUT, m, sizeof m);
     } else {
@@ -526,13 +940,13 @@ static int pump_one(int i) {
         uint32_t frame = get32(b);
         int port = b[4] & 3;
         store(frame, port, b + 5);
-        if (g_host) broadcast_input(frame, port, b + 5, i); /* relay to the other joiners */
+        if (g_host && !g_relay) broadcast_input(frame, port, b + 5, i); /* relay to the other joiners */
     } else if (type == MSG_HASH && len == 13) {
         uint32_t frame = get32(b);
         uint64_t h = (uint64_t)get32(b + 4) << 32 | get32(b + 8);
         int from = b[12] & 3;
         check_hash(frame, h, from);
-        if (g_host) { /* relay */
+        if (g_host && !g_relay) { /* relay */
             for (int p = 1; p < g_players; p++)
                 if (p != i && g_peer[p] != BAD_SOCK) send_msg(g_peer[p], MSG_HASH, b, len);
         }
@@ -612,7 +1026,22 @@ void netplay_pads(uint32_t status) {
         put32(m + 4, (uint32_t)(h >> 32));
         put32(m + 8, (uint32_t)h);
         m[12] = (uint8_t)g_me;
-        if (g_host) { for (int p = 1; p < g_players; p++) if (g_peer[p] != BAD_SOCK) send_msg(g_peer[p], MSG_HASH, m, sizeof m); }
+        if (g_host && !g_relay) { for (int p = 1; p < g_players; p++) if (g_peer[p] != BAD_SOCK) send_msg(g_peer[p], MSG_HASH, m, sizeof m); }
         else send_msg(g_peer[0], MSG_HASH, m, sizeof m);
     }
 }
+
+/* the menu (online.c) closes the room connection when the player backs out of the online screens */
+void netplay_room_disconnect(void) {
+    g_cancel = 1;
+    room_disconnect();
+}
+const char *netplay_room_name(void) { return g_room_name; }
+void netplay_room_set_server(const char *addr) {
+    room_lock();
+    snprintf(g_room_server, sizeof g_room_server, "%s", addr ? addr : "");
+    room_unlock();
+}
+
+/* this machine's player (0-3) in a network game, -1 when there's none */
+int netplay_local_port(void) { return g_netplay ? g_me : -1; }

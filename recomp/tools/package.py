@@ -83,6 +83,17 @@ The keyboard is player 1:
     L: Q             R: E                 START: Enter
 F11 or Alt+Enter toggles fullscreen.
 
+Online
+------
+VS Mode > Number of Players > Online (the row under 4 Players): Quick Match, the list of open rooms,
+making a room (public, or private with a code to give friends) and joining with a code. When the
+room's host starts, every player's game restarts into the match (a few seconds).
+For now the room server runs on one of your own PCs: server/room_server.py (Python 3), or on Windows
+double-click server/start-room-server.bat. It shows the address to enter in the game (Online >
+Room server); on the PC running it, enter 127.0.0.1. Other devices (a Steam Deck too) must be on the
+same home network, and Windows asks once to let Python through its firewall: allow it on private
+networks. The name you show to others and the server's address are kept in user/online.cfg.
+
 Options
 -------
 {help}
@@ -136,6 +147,12 @@ def main():
         with open(launcher, "w", newline="\n") as f:
             f.write(LAUNCHER)
         os.chmod(launcher, os.stat(launcher).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    srv = os.path.join(dest, "server")  # the online room server (Python)
+    os.makedirs(srv)
+    shutil.copy2(os.path.join(ROOT, "recomp", "server", "room_server.py"), srv)
+    if is_win:
+        shutil.copy2(os.path.join(ROOT, "recomp", "server", "start-room-server.bat"), srv)
 
     help_text = subprocess.run([os.path.join(dest, exe_name), "--help"], capture_output=True, text=True,
                                cwd=dest).stdout.strip()

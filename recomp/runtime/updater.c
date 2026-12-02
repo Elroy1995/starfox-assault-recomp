@@ -408,3 +408,38 @@ void updater_restart(void) {
     exit(0); /* couldn't start it: the player starts it again */
 #endif
 }
+
+/* Starts the program again with these arguments (args[0] is ignored; NULL-terminated) and ends this one. The
+ * new copy keeps this one's environment, output and (on Windows) desktop: online.c restarts the game into an
+ * online match this way. */
+void updater_relaunch(const char *const *args) {
+    printf("[online] restarting %s\n", g_exe);
+    fflush(stdout);
+    fflush(stderr);
+#ifdef _WIN32
+    char cmd[4096];
+    snprintf(cmd, sizeof cmd, "\"%s\"", g_exe);
+    for (int i = 1; args[i]; i++) {
+        size_t n = strlen(cmd);
+        snprintf(cmd + n, sizeof cmd - n, " \"%s\"", args[i]);
+    }
+    STARTUPINFOA si = {sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi;
+    char cwd[1100];
+    GetCurrentDirectoryA(sizeof cwd, cwd);
+    if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, cwd, &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    } else {
+        printf("[online] couldn't restart (error %lu)\n", (unsigned long)GetLastError());
+    }
+    _exit(0);
+#else
+    execv(g_exe, (char *const *)args);
+    _exit(0);
+#endif
+}
