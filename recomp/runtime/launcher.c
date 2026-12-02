@@ -848,10 +848,14 @@ static int in_game_mode(void) {
 /* ---- the screen -------------------------------------------------------------------------------- */
 #define VW 960
 #define VH 600
-enum { SCREEN_MAIN, SCREEN_BROWSE, SCREEN_NET };
+enum { SCREEN_MAIN, SCREEN_BROWSE, SCREEN_NET, SCREEN_MODS };
 /* The Online button (LAN netplay) is hidden for now; the page and netplay.c stay. */
 #define SHOW_ONLINE 0
-enum { ITEM_DISC, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_PLAY, ITEM_ONLINE, ITEM_QUIT, ITEM_COUNT };
+enum { ITEM_DISC, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_PLAY, ITEM_MODS, ITEM_ONLINE, ITEM_QUIT, ITEM_COUNT };
+/* the Mods page (mods.c): the folders in user/mods, each on or off, in order */
+void mods_scan(void), mods_save(void), mods_set(int i, int on), mods_folder(char *out, size_t n), mods_open_folder(void);
+int mods_count(void), mods_on(int i), mods_files(int i), mods_move(int i, int dir);
+const char *mods_name(int i);
 #define BROWSE_ROWS 9
 #define ROW_H 40.0f
 
@@ -906,7 +910,7 @@ static void draw_update_banner(SDL_Renderer *r, Uint32 now) {
 }
 
 /* Main-screen layout (logical 960x600). */
-typedef struct { SDL_FRect disc_card, browse, display_card, seg, fps_card, fps_seg, wide_card, wide_seg, res_card, res_seg, aa_card, aa_seg, up_card, up_seg, play, online, quit; } Layout;
+typedef struct { SDL_FRect disc_card, browse, display_card, seg, fps_card, fps_seg, wide_card, wide_seg, res_card, res_seg, aa_card, aa_seg, up_card, up_seg, play, mods, online, quit; } Layout;
 static Layout main_layout(void) {
     Layout L;
     L.disc_card = (SDL_FRect){64, 190, 560, 76};
@@ -918,14 +922,15 @@ static Layout main_layout(void) {
         *cards[i] = (SDL_FRect){64, y, 560, 35};
         *segs[i] = (SDL_FRect){64 + 560 - 5 - 250, y + 3, 250, 29};
     }
-    L.play = (SDL_FRect){64, 512, SHOW_ONLINE ? 300 : 424, 46};
-    L.online = (SDL_FRect){64 + 312, 512, 112, 46};
+    L.play = (SDL_FRect){64, 512, 300, 46};
+    L.mods = (SDL_FRect){64 + 312, 512, 112, 46};
+    L.online = L.mods; /* (hidden: SHOW_ONLINE) */
     L.quit = (SDL_FRect){64 + 436, 512, 124, 46};
     return L;
 }
 static SDL_FRect item_rect(const Layout *L, int item) {
     return item == ITEM_DISC ? L->browse : item == ITEM_DISPLAY ? L->seg : item == ITEM_FPS ? L->fps_seg
-         : item == ITEM_WIDE ? L->wide_seg : item == ITEM_RES ? L->res_seg : item == ITEM_AA ? L->aa_seg : item == ITEM_UP ? L->up_seg : item == ITEM_PLAY ? L->play : item == ITEM_ONLINE ? L->online : L->quit;
+         : item == ITEM_WIDE ? L->wide_seg : item == ITEM_RES ? L->res_seg : item == ITEM_AA ? L->aa_seg : item == ITEM_UP ? L->up_seg : item == ITEM_PLAY ? L->play : item == ITEM_MODS ? L->mods : item == ITEM_ONLINE ? L->online : L->quit;
 }
 
 /* the Online page (logical 960x600) */
@@ -1021,8 +1026,9 @@ static void draw_pads(SDL_Renderer *r, float fade) {
     text(r, "VS mode: up to 4 players.", x, y + 4, 12, alpha(C_FAINT, fade));
     text(r, "Bots: Z on the character screen,", x, y + 22, 12, alpha(C_FAINT, fade));
     text(r, "then left/right and A to choose", x, y + 38, 12, alpha(C_FAINT, fade));
-    text(r, "its character (Z again: random).", x, y + 54, 12, alpha(C_FAINT, fade));
-    text(r, "L takes the last one out again.", x, y + 70, 12, alpha(C_FAINT, fade));
+    text(r, "its character, then its handicap", x, y + 54, 12, alpha(C_FAINT, fade));
+    text(r, "(Z again: random). L takes the", x, y + 70, 12, alpha(C_FAINT, fade));
+    text(r, "last one out again.", x, y + 86, 12, alpha(C_FAINT, fade));
 }
 
 int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, size_t disc_n) {
@@ -1062,6 +1068,8 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
     float hov[ITEM_COUNT] = {0}, seg_pos = g_fullscreen ? 1.0f : 0.0f, fps_pos = g_fps60 ? 1.0f : 0.0f, fade = 0;
     float res_pos = (float)res_index(g_res), wide_pos = g_wide ? 1.0f : 0.0f, aa_pos = (float)aa_index(g_aa), up_pos = (float)up_index(g_up);
     int net_sel = 0, net_busy = 0, net_hover = -1; /* Online page: row 0 host, 1 join */
+    int msel = 0, mscroll = 0, mhover = -1; /* Mods page: the row chosen (the last row opens the folder) */
+    #define mods_rows() (mods_count() + (in_game_mode() ? 0 : 1))
     char my_addr[200] = "";
     Uint32 last = SDL_GetTicks();
     Layout L = main_layout();
@@ -1185,7 +1193,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     else if (inside(L.aa_card, mx, my)) hit = ITEM_AA;
                     else if (inside(L.up_card, mx, my)) hit = ITEM_UP;
                     else if (inside(L.play, mx, my)) hit = ITEM_PLAY;
-                    else if (SHOW_ONLINE && inside(L.online, mx, my)) hit = ITEM_ONLINE;
+                    else if (inside(L.mods, mx, my)) hit = ITEM_MODS;
                     else if (inside(L.quit, mx, my)) hit = ITEM_QUIT;
                     hover = hit;
                     if (hit >= 0) sel = hit;
@@ -1202,6 +1210,14 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     if (hit == ITEM_RES && e.type == SDL_MOUSEBUTTONDOWN)
                         res_click = inside(L.res_seg, mx, my) ? (int)((mx - L.res_seg.x) * 5 / L.res_seg.w)
                                                                : (res_index(g_res) + 1) % 5;
+                } else if (screen == SCREEN_MODS) {
+                    SDL_FRect list = browse_list();
+                    mhover = -1;
+                    if (inside(browse_back(), mx, my)) hit = mhover = -2;
+                    else if (inside(list, mx, my) && my >= list.y + 8) {
+                        int k = (int)((my - list.y - 8) / ROW_H);
+                        if (k < BROWSE_ROWS && mscroll + k < mods_rows()) { mhover = mscroll + k; msel = mhover; hit = mhover; }
+                    }
                 } else if (screen == SCREEN_NET) {
                     net_hover = -1;
                     if (inside(browse_back(), mx, my)) hit = -2;
@@ -1339,7 +1355,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 } else if (sel == ITEM_RES) {
                     int i = res_index(g_res) + (side > 0 ? 1 : -1);
                     if (i >= 0 && i < 5) { g_res = k_res_value[i]; save_settings(); }
-                } else if (sel == ITEM_PLAY || sel == ITEM_ONLINE || sel == ITEM_QUIT) {
+                } else if (sel == ITEM_PLAY || sel == ITEM_MODS || sel == ITEM_ONLINE || sel == ITEM_QUIT) {
                     sel += side > 0 ? 1 : -1;
                     if (!SHOW_ONLINE && sel == ITEM_ONLINE) sel += side > 0 ? 1 : -1;
                     if (sel < ITEM_PLAY) sel = ITEM_PLAY;
@@ -1383,6 +1399,11 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     g_res = k_res_value[(res_index(g_res) + 1) % 5];
                     save_settings();
                     break;
+                case ITEM_MODS:
+                    screen = SCREEN_MODS;
+                    mods_scan();
+                    msel = mscroll = 0;
+                    break;
                 case ITEM_ONLINE:
                     if (!disc_ok) { snprintf(msg, sizeof msg, "Choose your disc image first"); msg_ok = 0; sel = ITEM_DISC; break; }
                     screen = SCREEN_NET;
@@ -1393,6 +1414,30 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 case ITEM_QUIT: result = 0; running = 0; break;
                 }
             }
+        } else if (screen == SCREEN_MODS) {
+            int rows = mods_rows(), n = mods_count();
+            if (clicked >= 0) { msel = clicked; act = 1; }
+            if (move == 1 || move == -1) {
+                msel += move;
+                if (msel < 0) msel = 0;
+                if (msel >= rows) msel = rows - 1;
+            } else if (move || side) { /* LB/RB, Page Up/Down or left/right: the chosen mod moves up or down */
+                int d = (move ? move : side) > 0 ? 1 : -1;
+                if (msel < n) { msel = mods_move(msel, d); mods_save(); }
+            }
+            if (wheel) {
+                mscroll += wheel;
+                if (mscroll > rows - BROWSE_ROWS) mscroll = rows - BROWSE_ROWS;
+                if (mscroll < 0) mscroll = 0;
+            }
+            if (act && msel >= 0 && msel < rows) {
+                if (msel < n) { mods_set(msel, !mods_on(msel)); mods_save(); }
+                else mods_open_folder();
+            }
+            if (play && disc_ok) { mods_save(); result = 1; running = 0; }
+            if (back) { mods_save(); screen = SCREEN_MAIN; sel = ITEM_MODS; }
+            if (msel < mscroll) mscroll = msel;
+            if (msel >= mscroll + BROWSE_ROWS) mscroll = msel - BROWSE_ROWS + 1;
         } else if (screen == SCREEN_NET) {
             char nmsg[200];
             int ns = netplay_status(nmsg, sizeof nmsg);
@@ -1579,11 +1624,9 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             text_ex(r, "Play", L.play.x + (L.play.w - pw) / 2, L.play.y + L.play.h / 2 - 26 * 0.56f, 26,
                     disc_ok ? C_TEXT : C_FAINT, 0.4f, 1);
             if (disc_ok) badge(r, "START", L.play.x + L.play.w - 74, L.play.y + L.play.h / 2, (SDL_Color){200, 222, 255, 200}, 0);
-            if (SHOW_ONLINE) {
-                FOCUS(ITEM_ONLINE, 16);
-                rrect(r, L.online, 16, mix(C_CARD, C_CARD_HI, hov[ITEM_ONLINE]));
-                text_vc(r, "Online", L.online.x + (L.online.w - text_w("Online", 18, 0)) / 2, L.online.y, L.online.h, 18, C_TEXT, 0);
-            }
+            FOCUS(ITEM_MODS, 16);
+            rrect(r, L.mods, 16, mix(C_CARD, C_CARD_HI, hov[ITEM_MODS]));
+            text_vc(r, "Mods", L.mods.x + (L.mods.w - text_w("Mods", 18, 0)) / 2, L.mods.y, L.mods.h, 18, C_TEXT, 0);
             FOCUS(ITEM_QUIT, 16);
             rrect(r, L.quit, 16, mix(C_CARD, C_CARD_HI, hov[ITEM_QUIT]));
             text_vc(r, "Quit", L.quit.x + (L.quit.w - text_w("Quit", 18, 0)) / 2, L.quit.y, L.quit.h, 18, C_MUTED, 0);
@@ -1591,6 +1634,42 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             static const char *const h[] = {"A", "Select", "B", "Back", "#START", "Play", "#F11", "Fullscreen", "Y", "Update"};
             hints(r, h, updater_state() == UPD_AVAILABLE || updater_state() == UPD_FAILED ? 10 : 8);
             #undef FOCUS
+        } else if (screen == SCREEN_MODS) {
+            SDL_FRect bk = browse_back();
+            rrect(r, bk, 12, mhover == -2 ? C_CARD_HI : C_CARD);
+            text_vc(r, LARROW " Back", bk.x + 16, bk.y, bk.h, 15, C_TEXT, 0);
+            text_ex(r, "Mods", 64, 92, 30, C_TEXT, -0.2f, 1);
+            text(r, "Each mod is a folder in the mods folder, laid out like the disc's files. Lower in the list wins.", 64, 134, 15, C_MUTED);
+            SDL_FRect list = browse_list();
+            rrect(r, list, 16, C_CARD);
+            int rows = mods_rows(), n = mods_count();
+            for (int k = 0; k < BROWSE_ROWS && mscroll + k < rows; k++) {
+                int i = mscroll + k;
+                SDL_FRect row = {list.x + 8, list.y + 8 + k * ROW_H, list.w - 16 - 10, ROW_H - 4};
+                if (i == msel && (focus_visible || mhover == i)) rrect(r, row, 10, focus_visible ? (SDL_Color){38, 56, 100, 255} : C_CARD_HI);
+                if (i < n) {
+                    int on = mods_on(i);
+                    SDL_FRect sw = {row.x + 10, row.y + (row.h - 22) / 2, 44, 22}; /* the switch */
+                    rrect(r, sw, 11, on ? C_ACCENT : C_TRACK);
+                    circle(r, on ? sw.x + sw.w - 11 : sw.x + 11, sw.y + 11, 8, on ? C_TEXT : C_MUTED);
+                    char files[48];
+                    snprintf(files, sizeof files, "%d file%s", mods_files(i), mods_files(i) == 1 ? "" : "s");
+                    float fw = text_w(files, 14, 0);
+                    ellipsize(tmp, sizeof tmp, mods_name(i), 17, row.w - 90 - fw - 24, 0);
+                    text_vc(r, tmp, row.x + 68, row.y, row.h, 17, on ? C_TEXT : C_MUTED, on);
+                    text_vc(r, files, row.x + row.w - fw - 12, row.y, row.h, 14, C_FAINT, 0);
+                } else {
+                    icon_folder(r, row.x + 22, row.y + row.h / 2 - 9, C_AMBER);
+                    text_vc(r, "Open the mods folder", row.x + 68, row.y, row.h, 17, C_TEXT, 0);
+                }
+            }
+            if (!n) text(r, "No mods yet: put each mod in its own folder in the mods folder, then come back here.", 64, list.y + list.h + 12, 14, C_MUTED);
+            char folder[1100];
+            mods_folder(folder, sizeof folder);
+            ellipsize(tmp, sizeof tmp, folder, 14, VW - 128, 1);
+            text(r, tmp, 64, list.y + list.h + (n ? 12 : 34), 14, C_FAINT);
+            static const char *const h[] = {"A", "On / Off", "#LB/RB", "Move", "B", "Back", "#START", "Play"};
+            hints(r, h, disc_ok ? 8 : 6);
         } else if (screen == SCREEN_NET) {
             SDL_FRect bk = browse_back();
             rrect(r, bk, 12, C_CARD);

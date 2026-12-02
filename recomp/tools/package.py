@@ -79,6 +79,19 @@ Every texture the game shows is then saved to user/GF7E01/dump/textures/. Edit o
 keep its name, and put it in user/GF7E01/textures/. Save PNGs without interlacing. Replacements
 can be any size; the same shape as the original (2x, 4x...) looks right.
 
+Mods
+----
+A mod changes the game's files (models, textures, levels, music, sounds, text, menus) without
+rebuilding a disc image. Put each mod in its own folder in user/mods/, laid out like the disc's
+files: a file in it with the same name and path as one of the disc's replaces it, at any size.
+For example user/mods/My Mod/bgm/A00001.dsp replaces the disc's bgm/A00001.dsp. (To see the disc's
+files: Dolphin's game Properties > Filesystem > right-click the disc > Extract Entire Disc; a mod's
+files may also sit in a files/ folder of its own, as Dolphin writes them.)
+The start screen's Mods page lists the mods: A turns one on or off, LB/RB (or left/right) moves it.
+When two mods change the same file, the one lower in the list wins. The game's code can't be
+changed this way: .dol and .rel files in a mod are left out. What each mod replaced is written to
+user/sfa.log. HD texture packs (below) are separate and work alongside mods.
+
 Controls
 --------
 Any SDL game controller (the Steam Deck's own controls included), or the keyboard. Up to four

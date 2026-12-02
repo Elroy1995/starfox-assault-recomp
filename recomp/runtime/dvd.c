@@ -5,6 +5,11 @@
  * main.dol and fst.bin at the offsets boot.bin records, and every file at the offset its FST entry
  * records. The SDK's DVD driver is recompiled unchanged and talks to
  * the DI registers below; commands complete immediately and raise the DI transfer interrupt.
+ *
+ * File mods (mods.c): a mod's file replaces the disc's file of that name. The game finds its files through the
+ * disc's file table (FST: name, offset and size of each), which it reads from the disc at boot, so the table it
+ * gets is a copy in which each replaced file has the mod file's size and a new place past the end of the disc;
+ * reads there come from the mod file. The disc itself is left as it is.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +30,7 @@
 #define DISR_TCINTMASK 0x08u
 #define OS_INTERRUPT_PI_DI 21
 
-typedef struct { uint32_t offset, size; char *path; } DiscFile;
+typedef struct { uint32_t offset, size; char *path; const uint8_t *mem; } DiscFile; /* mem: served from memory */
 static DiscFile *g_files;
 static int g_nfiles, g_cap;
 static unsigned long g_reads, g_read_bytes;
@@ -37,6 +42,7 @@ static void add_file(uint32_t offset, uint32_t size, const char *path) {
     }
     g_files[g_nfiles].offset = offset;
     g_files[g_nfiles].size = size;
+    g_files[g_nfiles].mem = NULL;
     g_files[g_nfiles].path = malloc(strlen(path) + 1);
     strcpy(g_files[g_nfiles].path, path);
     g_nfiles++;
@@ -128,11 +134,89 @@ static void dvd_init_folder(const char *root) {
     printf("[recomp] dvd: %d files mapped from %s\n", g_nfiles, root);
 }
 
+static void disc_read_host(uint32_t offset, uint8_t *dst, uint32_t len, uint32_t guest_dest);
+void mods_scan(void);
+int mods_count(void), mods_any_on(void);
+const char *mods_name(int i);
+int mods_file_for(int i, const char *rel, char *out, size_t n);
+
+static int has_ext(const char *name, const char *ext) {
+    size_t n = strlen(name), e = strlen(ext);
+    if (n < e) return 0;
+    for (size_t k = 0; k < e; k++) {
+        char a = name[n - e + k], b = ext[k];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* File mods (see the top): the file table, rewritten for the mods that are on. */
+static void apply_mods(void) {
+    mods_scan();
+    if (!mods_any_on()) return;
+    uint8_t boot[0x440];
+    disc_read_host(0, boot, sizeof boot, 0);
+    uint32_t fst_off = be32p(boot + 0x424), fst_size = be32p(boot + 0x428);
+    if (fst_size < 12 || fst_size > (32u << 20)) return;
+    uint8_t *fst = malloc(fst_size);
+    disc_read_host(fst_off, fst, fst_size, 0);
+    uint32_t count = be32p(fst + 8);
+    if ((uint64_t)count * 12 > fst_size) { free(fst); return; }
+    const char *names = (const char *)fst + count * 12;
+    uint64_t next = 0;
+    for (int k = 0; k < g_nfiles; k++)
+        if ((uint64_t)g_files[k].offset + g_files[k].size > next) next = (uint64_t)g_files[k].offset + g_files[k].size;
+    next = (next + 0xFFFFF) & ~(uint64_t)0xFFFFF; /* past the end of the disc */
+    int nmods = mods_count(), replaced[64] = {0}, code_skipped = 0, total = 0;
+    char rel[1024], path[1400];
+    uint32_t dir_end[64], depth = 0;
+    size_t dir_len[64];
+    rel[0] = 0;
+    dir_end[0] = count;
+    dir_len[0] = 0;
+    for (uint32_t i = 1; i < count; i++) {
+        while (depth > 0 && i >= dir_end[depth]) rel[dir_len[--depth]] = 0;
+        uint8_t *e = fst + i * 12;
+        const char *name = names + (be32p(e) & 0xFFFFFF);
+        size_t len = strlen(rel);
+        snprintf(rel + len, sizeof rel - len, "%s%s", len ? "/" : "", name);
+        if (e[0]) { /* a directory */
+            if (depth < 63) { depth++; dir_end[depth] = be32p(e + 8); dir_len[depth] = len; }
+            continue;
+        }
+        for (int m = nmods - 1; m >= 0; m--) { /* the mod furthest down the list wins */
+            if (!mods_file_for(m, rel, path, sizeof path)) continue;
+            if (has_ext(rel, ".rel") || has_ext(rel, ".dol")) { code_skipped++; break; } /* game code: recompiled */
+            long size = file_size(path);
+            if (size < 0 || next + (uint64_t)size >= 0xFFF00000u) break; /* (offsets are 32-bit) */
+            uint8_t *p = e + 4;
+            p[0] = (uint8_t)(next >> 24); p[1] = (uint8_t)(next >> 16); p[2] = (uint8_t)(next >> 8); p[3] = (uint8_t)next;
+            p = e + 8;
+            p[0] = (uint8_t)(size >> 24); p[1] = (uint8_t)(size >> 16); p[2] = (uint8_t)(size >> 8); p[3] = (uint8_t)size;
+            add_file((uint32_t)next, (uint32_t)size, path);
+            next = (next + (uint64_t)size + 0x7FFF) & ~(uint64_t)0x7FFF;
+            if (m < 64) replaced[m]++;
+            total++;
+            break;
+        }
+        rel[len] = 0;
+    }
+    add_file(fst_off, fst_size, "(the file table, rewritten for mods)");
+    g_files[g_nfiles - 1].mem = fst; /* kept for the whole run */
+    for (int m = 0; m < nmods && m < 64; m++)
+        if (replaced[m]) printf("[mods] %s: %d file%s\n", mods_name(m), replaced[m], replaced[m] == 1 ? "" : "s");
+    if (code_skipped) printf("[mods] %d .dol/.rel file%s left out: the game's code can't be changed by a file mod\n", code_skipped, code_skipped == 1 ? "" : "s");
+    printf("[mods] %d disc file%s replaced\n", total, total == 1 ? "" : "s");
+    fflush(stdout);
+}
+
 /* The disc comes from an extracted folder (sys/ and files/, as Dolphin's "Extract Entire Disc"
  * writes them) or from a disc image file. */
 void rt_dvd_init(const char *root) {
     if (is_directory(root)) dvd_init_folder(root);
     else dvd_init_image(root);
+    apply_mods();
 }
 
 /* The most recently used disc file stays open (a disc image is read many times). */
@@ -155,6 +239,10 @@ static void disc_read_host(uint32_t offset, uint8_t *dst, uint32_t len, uint32_t
         uint64_t hi64 = (uint64_t)offset + len < (uint64_t)df->offset + df->size ? (uint64_t)offset + len
                                                                                    : (uint64_t)df->offset + df->size;
         if (lo >= hi64) continue;
+        if (df->mem) { /* (later entries win: the rewritten file table over the disc's) */
+            memcpy(dst + (lo - offset), df->mem + (lo - df->offset), (size_t)(hi64 - lo));
+            continue;
+        }
         if (guest_dest && g_reads <= 5000)
             printf("[dvd] read %s +0x%X (%u bytes) -> %08X\n", df->path, lo - df->offset, (unsigned)(hi64 - lo),
                    guest_dest);
