@@ -23,6 +23,9 @@
   <a href="#-building-from-source">Building</a>
 </p>
 
+> [!NOTE]
+> 🌐 **Online multiplayer is coming soon!** VS matches over the internet, with public rooms, Quick Match and private room codes, are being worked on. Watch this repo (**Watch → Custom → Releases**) to hear when it's out.
+
 > [!IMPORTANT]
 > This project contains **no game files**. You need your own copy of *Star Fox: Assault* (USA, `GF7E01`) as a disc image.
 
@@ -52,6 +55,7 @@
 | 🧑‍🚀 **Story as anyone** | Play the story missions' on-foot parts as Falco, Slippy or Krystal instead of Fox. |
 | 🧩 **Mods** | Drop-in folders replace any of the game's files: models, textures, levels, music, text. |
 | 🖼️ **HD texture packs** | Dolphin texture packs work as they are. |
+| 🌐 **Online play** | *Coming soon:* VS matches over the internet with public rooms, Quick Match and private codes. |
 | 🔄 **Updates** | The start screen tells you when a new version is out and installs it for you. Your saves stay. |
 
 ## 🚀 Getting started
