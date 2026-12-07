@@ -40,11 +40,13 @@
 #define LARROW "\xE2\x80\xB9"
 
 /* ---- colors ------------------------------------------------------------------------------------ */
-static const SDL_Color C_TEXT = {238, 243, 255, 255}, C_MUTED = {141, 154, 184, 255}, C_FAINT = {91, 103, 133, 255},
-                       C_ACCENT = {59, 130, 246, 255}, C_ACCENT_HI = {96, 160, 255, 255},
-                       C_CARD = {18, 26, 48, 255}, C_CARD_HI = {26, 37, 66, 255}, C_TRACK = {11, 17, 34, 255},
-                       C_GREEN = {52, 211, 153, 255}, C_RED = {248, 113, 113, 255}, C_AMBER = {251, 191, 36, 255},
-                       C_RING = {214, 228, 255, 255}, C_DARK = {7, 11, 24, 255};
+/* a cockpit display: deep blue-teal panels with cyan frames, amber for what's selected */
+static const SDL_Color C_TEXT = {236, 246, 255, 255}, C_MUTED = {136, 168, 196, 255}, C_FAINT = {82, 112, 140, 255},
+                       C_ACCENT = {14, 150, 214, 255}, C_ACCENT_HI = {70, 205, 250, 255},
+                       C_CARD = {9, 24, 42, 238}, C_CARD_HI = {14, 38, 62, 245}, C_TRACK = {4, 12, 24, 255},
+                       C_GREEN = {74, 222, 128, 255}, C_RED = {248, 113, 113, 255}, C_AMBER = {251, 191, 36, 255},
+                       C_RING = {255, 186, 40, 255}, C_DARK = {4, 9, 20, 255},
+                       C_FRAME = {38, 112, 150, 255}, C_FRAME_DIM = {24, 66, 94, 255};
 
 static SDL_Color mix(SDL_Color a, SDL_Color b, float t) {
     if (t < 0) t = 0;
@@ -221,6 +223,7 @@ static float text_w(const char *s, float size, float track) {
 
 /* Draw at (x, y) = top-left of the 24-unit cell scaled to `size` pixels; returns the width. Bold draws
  * twice, a fraction of a pixel apart. */
+static float g_shear; /* text slant: the top of a letter moves this much of its height to the right */
 static float text_ex(SDL_Renderer *r, const char *s, float x, float y, float size, SDL_Color c, float track, int bold) {
     if (!g_font_ok) return 0;
     float k = size / FCELL, x0 = x;
@@ -235,7 +238,18 @@ static float text_ex(SDL_Renderer *r, const char *s, float x, float y, float siz
         int g = ch - 32;
         SDL_Rect src = {(g % FCOLS) * cell, (g / FCOLS) * cell, cell, cell};
         SDL_FRect dst = {x - FPAD * k, y - FPAD * k, (FCELL + 2 * FPAD) * k, (FCELL + 2 * FPAD) * k};
-        if (ch != ' ') {
+        if (ch != ' ' && g_shear) { /* slanted: the cell as two triangles with the top moved right */
+            int tw = 0, th = 0;
+            SDL_QueryTexture(t, NULL, NULL, &tw, &th);
+            float u0 = (float)src.x / tw, u1 = (float)(src.x + src.w) / tw, v0 = (float)src.y / th, v1 = (float)(src.y + src.h) / th;
+            for (int pass = 0; pass <= bold; pass++) {
+                float ox = dst.x + pass * size * 0.035f, sh = g_shear * dst.h;
+                SDL_Vertex v[4] = {{{ox + sh, dst.y}, c, {u0, v0}}, {{ox + dst.w + sh, dst.y}, c, {u1, v0}},
+                                   {{ox, dst.y + dst.h}, c, {u0, v1}}, {{ox + dst.w, dst.y + dst.h}, c, {u1, v1}}};
+                static const int idx[6] = {0, 1, 2, 1, 3, 2};
+                SDL_RenderGeometry(r, t, v, 4, idx, 6);
+            }
+        } else if (ch != ' ') {
             SDL_RenderCopyF(r, t, &src, &dst);
             if (bold) { dst.x += size * 0.035f; SDL_RenderCopyF(r, t, &src, &dst); }
         }
@@ -305,7 +319,15 @@ static void glow(SDL_Renderer *r, float cx, float cy, float rad, SDL_Color c) {
 
 /* Filled rounded rectangle: four disc quarters and three rectangles, which don't overlap (so
  * translucent colours stay even). */
+static void chamfer(SDL_Renderer *r, SDL_FRect b, float cut, SDL_Color c);
+static void rrect_round(SDL_Renderer *r, SDL_FRect b, float rad, SDL_Color c);
+/* Cards and buttons (radius 9 and up) are drawn angular, in the HUD style (chamfer, below); small shapes
+ * (icons, key caps, the scroll bar) stay round. */
 static void rrect(SDL_Renderer *r, SDL_FRect b, float rad, SDL_Color c) {
+    if (rad >= 9) chamfer(r, b, rad * 0.8f, c);
+    else rrect_round(r, b, rad, c);
+}
+static void rrect_round(SDL_Renderer *r, SDL_FRect b, float rad, SDL_Color c) {
     b.x = roundf(b.x); b.y = roundf(b.y); b.w = roundf(b.w); b.h = roundf(b.h);
     if (rad > b.w / 2) rad = b.w / 2;
     if (rad > b.h / 2) rad = b.h / 2;
@@ -335,6 +357,44 @@ static void vgradient(SDL_Renderer *r, SDL_FRect b, SDL_Color top, SDL_Color bot
                        {{b.x, b.y + b.h}, bottom, {0, 0}}, {{b.x + b.w, b.y + b.h}, bottom, {0, 0}}};
     static const int idx[6] = {0, 1, 2, 1, 3, 2};
     SDL_RenderGeometry(r, NULL, v, 4, idx, 6);
+}
+
+/* ---- the HUD look -------------------------------------------------------------------------------------
+ * Panels and buttons are angular, like a cockpit display: the top-left and bottom-right corners are cut
+ * off at 45 degrees (`cut` pixels), with a thin bright frame. */
+static void poly(SDL_Renderer *r, const SDL_FPoint *p, int n, SDL_Color c) { /* convex, as a fan */
+    SDL_Vertex v[12];
+    int idx[30], k = 0;
+    for (int i = 0; i < n && i < 12; i++) v[i] = (SDL_Vertex){p[i], c, {0, 0}};
+    for (int i = 1; i + 1 < n && i < 11; i++) { idx[k++] = 0; idx[k++] = i; idx[k++] = i + 1; }
+    SDL_RenderGeometry(r, NULL, v, n, idx, k);
+}
+static void chamfer(SDL_Renderer *r, SDL_FRect b, float cut, SDL_Color c) {
+    if (cut > b.h / 2) cut = b.h / 2;
+    if (cut > b.w / 2) cut = b.w / 2;
+    SDL_FPoint p[6] = {{b.x + cut, b.y}, {b.x + b.w, b.y}, {b.x + b.w, b.y + b.h - cut},
+                       {b.x + b.w - cut, b.y + b.h}, {b.x, b.y + b.h}, {b.x, b.y + cut}};
+    poly(r, p, 6, c);
+}
+/* a framed panel: the frame colour, then the fill 1 pixel inside it */
+static void panel(SDL_Renderer *r, SDL_FRect b, float cut, SDL_Color fill, SDL_Color frame) {
+    chamfer(r, b, cut, frame);
+    chamfer(r, (SDL_FRect){b.x + 1, b.y + 1, b.w - 2, b.h - 2}, cut - 0.4f, fill);
+}
+/* left-to-right gradient over a rectangle */
+static void hgradient(SDL_Renderer *r, SDL_FRect b, SDL_Color left, SDL_Color right) {
+    SDL_Vertex v[4] = {{{b.x, b.y}, left, {0, 0}}, {{b.x + b.w, b.y}, right, {0, 0}},
+                       {{b.x, b.y + b.h}, left, {0, 0}}, {{b.x + b.w, b.y + b.h}, right, {0, 0}}};
+    static const int idx[6] = {0, 1, 2, 1, 3, 2};
+    SDL_RenderGeometry(r, NULL, v, 4, idx, 6);
+}
+/* an L-shaped corner mark (a HUD frame's corner): dx, dy = +1/-1 for the arms' directions */
+static void corner(SDL_Renderer *r, float x, float y, float dx, float dy, float len, SDL_Color c) {
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
+    SDL_FRect a = {dx > 0 ? x : x - len, dy > 0 ? y : y - 2, len, 2}, b = {dx > 0 ? x : x - 2, dy > 0 ? y : y - len, 2, len};
+    SDL_RenderFillRectF(r, &a);
+    SDL_RenderFillRectF(r, &b);
 }
 
 /* ---- icons ----------------------------------------------------------------------------------------- */
@@ -859,6 +919,8 @@ const char *mods_name(int i);
 #define BROWSE_ROWS 9
 #define ROW_H 40.0f
 
+static void poly(SDL_Renderer *r, const SDL_FPoint *p, int n, SDL_Color c);
+static void corner(SDL_Renderer *r, float x, float y, float dx, float dy, float len, SDL_Color c);
 typedef struct { float x, y, z; } Star;
 static Star g_stars[160];
 
@@ -868,9 +930,17 @@ static void star_reset(Star *s, int at_back) {
     s->z = at_back ? 1000.0f : (float)(rand() % 1000 + 1);
 }
 
+static int g_radar; /* the radar is drawn on the main screen only */
 static void draw_background(SDL_Renderer *r, float dt) {
-    vgradient(r, (SDL_FRect){0, 0, VW, VH}, (SDL_Color){6, 10, 22, 255}, (SDL_Color){12, 20, 42, 255});
+    static float t;
+    t += dt;
+    vgradient(r, (SDL_FRect){0, 0, VW, VH}, (SDL_Color){3, 8, 20, 255}, (SDL_Color){6, 22, 40, 255});
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    /* a faint targeting grid, scrolling slowly */
+    SDL_SetRenderDrawColor(r, 40, 140, 190, 14);
+    float off = fmodf(t * 6.0f, 40.0f);
+    for (float gx = -40 + off; gx < VW; gx += 40) SDL_RenderDrawLineF(r, gx, 0, gx, VH);
+    for (float gy = -40 + off; gy < VH; gy += 40) SDL_RenderDrawLineF(r, 0, gy, VW, gy);
     for (int i = 0; i < (int)(sizeof g_stars / sizeof g_stars[0]); i++) { /* a slow warp */
         Star *s = &g_stars[i];
         float pz = s->z;
@@ -880,13 +950,40 @@ static void draw_background(SDL_Renderer *r, float dt) {
         float x1 = VW * 0.68f + s->x / s->z * 300, y1 = VH * 0.42f + s->y / s->z * 300;
         if (x1 < 0 || x1 >= VW || y1 < 0 || y1 >= VH) { star_reset(s, 1); continue; }
         float b = 1.0f - s->z / 1000.0f;
-        SDL_SetRenderDrawColor(r, 170, 195, 255, (Uint8)(40 + 150 * b * b));
+        SDL_SetRenderDrawColor(r, 150, 220, 255, (Uint8)(40 + 160 * b * b));
         SDL_RenderDrawLineF(r, x0, y0, x1, y1);
     }
-    /* a planet rising at the bottom right, with a blue rim of light */
-    glow(r, VW - 40, VH + 380, 760, alpha(C_ACCENT, 0.30f));
-    circle(r, VW - 40, VH + 380, 560, (SDL_Color){14, 24, 52, 255});
-    circle(r, VW - 52, VH + 392, 556, (SDL_Color){9, 15, 33, 255});
+    /* a planet rising at the bottom right, with a cyan rim of light */
+    glow(r, VW - 40, VH + 380, 760, alpha(C_ACCENT, 0.32f));
+    circle(r, VW - 40, VH + 380, 560, (SDL_Color){10, 34, 60, 255});
+    circle(r, VW - 52, VH + 392, 556, (SDL_Color){5, 16, 32, 255});
+    /* a radar behind the controllers panel: rings, a cross and a turning sweep */
+    if (g_radar) {
+    float rx = 768, ry = 492, rr = 64; /* under the controllers panel */
+    for (int k = 1; k <= 3; k++) {
+        float rad = rr * k / 3;
+        SDL_FPoint pts[73];
+        for (int i = 0; i <= 72; i++) pts[i] = (SDL_FPoint){rx + rad * cosf(i * 0.0872665f), ry + rad * sinf(i * 0.0872665f)};
+        SDL_SetRenderDrawColor(r, 60, 180, 230, k == 3 ? 60 : 32);
+        SDL_RenderDrawLinesF(r, pts, 73);
+    }
+    SDL_SetRenderDrawColor(r, 60, 180, 230, 20);
+    SDL_RenderDrawLineF(r, rx - rr, ry, rx + rr, ry);
+    SDL_RenderDrawLineF(r, rx, ry - rr, rx, ry + rr);
+    float a0 = t * 1.2f;
+    for (int i = 0; i < 24; i++) { /* the sweep: a fan that fades behind its leading edge */
+        float a = a0 - i * 0.03f, a2 = a - 0.03f;
+        SDL_Color c = {60, 200, 250, (Uint8)(90 * (1 - i / 24.0f) * (1 - i / 24.0f))};
+        SDL_FPoint tri[3] = {{rx, ry}, {rx + rr * cosf(a), ry + rr * sinf(a)}, {rx + rr * cosf(a2), ry + rr * sinf(a2)}};
+        poly(r, tri, 3, c);
+    }
+    }
+    /* HUD corner marks */
+    SDL_Color cm = {70, 190, 240, 110};
+    corner(r, 20, 20, 1, 1, 26, cm);
+    corner(r, VW - 20, 20, -1, 1, 26, cm);
+    corner(r, 20, VH - 20, 1, -1, 26, cm);
+    corner(r, VW - 20, VH - 20, -1, -1, 26, cm);
 }
 
 /* The update banner (top right): shown when a newer release is offered, and while it installs. */
@@ -995,7 +1092,10 @@ static void draw_pads(SDL_Renderer *r, float fade) {
     static const SDL_Color player[4] = {{248, 113, 113, 255}, {96, 160, 255, 255}, {251, 191, 36, 255},
                                         {52, 211, 153, 255}}; /* the game's player colours */
     const float x = 656, w = VW - 64 - x;
-    text_ex(r, "CONTROLLERS", x, 222, 12, alpha(C_ACCENT_HI, fade), 2.2f, 1);
+    panel(r, (SDL_FRect){x - 16, 190, w + 32, 218}, 14, alpha(C_CARD, fade * 0.9f), alpha(C_FRAME_DIM, fade));
+    chamfer(r, (SDL_FRect){x, 224, 10, 8}, 3, alpha(C_RING, fade));
+    text_ex(r, "CONTROLLERS", x + 16, 222, 12, alpha(C_ACCENT_HI, fade), 2.2f, 1);
+    hgradient(r, (SDL_FRect){x, 240, w, 1}, alpha(C_FRAME, fade), alpha(C_FRAME, 0));
     float y = 252;
     int shown = g_npads < 4 ? g_npads : 4;
     for (int i = 0; i < shown; i++, y += 30) {
@@ -1519,13 +1619,20 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
         fade = approach(fade, 1, dt, 5);
         SDL_SetRenderDrawColor(r, 6, 10, 22, 255);
         SDL_RenderClear(r);
+        g_radar = screen == SCREEN_MAIN;
         draw_background(r, dt);
 
         if (screen == SCREEN_MAIN) {
             /* header */
-            text_ex(r, "STATIC RECOMPILATION", 64, 70, 13, alpha(C_ACCENT_HI, fade), 2.6f, 1);
-            text_ex(r, "Star Fox: Assault", 62, 90, 58, alpha(C_TEXT, fade), -0.6f, 1);
-            text(r, "Native for PC and Steam Deck  " BULLET "  GameCube, USA", 64, 162, 17, alpha(C_MUTED, fade));
+            chamfer(r, (SDL_FRect){64, 71, 18, 11}, 4, alpha(C_RING, fade));
+            text_ex(r, "STATIC RECOMPILATION", 90, 70, 13, alpha(C_ACCENT_HI, fade), 2.6f, 1);
+            g_shear = 0.2f; /* the title leans forward */
+            float title_w = text_ex(r, "Star Fox: Assault", 60, 88, 58, alpha(C_TEXT, fade), -0.6f, 1);
+            g_shear = 0;
+            /* speed streaks under the title: amber, then cyan, fading out to the right */
+            hgradient(r, (SDL_FRect){64, 150, title_w + 40, 3}, alpha(C_RING, 0.95f * fade), alpha(C_RING, 0));
+            hgradient(r, (SDL_FRect){92, 156, title_w * 0.7f, 2}, alpha(C_ACCENT_HI, 0.8f * fade), alpha(C_ACCENT_HI, 0));
+            text(r, "Native for PC and Steam Deck  " BULLET "  GameCube, USA", 64, 164, 16, alpha(C_MUTED, fade));
             snprintf(tmp, sizeof tmp, "v%s", updater_version());
             text(r, tmp, VW - 64 - text_w(tmp, 14, 0), 70, 14, alpha(C_FAINT, fade));
             draw_update_banner(r, now);
@@ -1546,7 +1653,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             #define FOCUS(item, rad)                 if (focus_visible && sel == (item)) rrect(r, grow(item_rect(&L, item), ring_k), (rad) + ring_k, alpha(C_RING, 0.95f))
 
             /* game disc card */
-            rrect(r, L.disc_card, 16, mix(C_CARD, C_CARD_HI, hov[ITEM_DISC]));
+            panel(r, L.disc_card, 16, mix(C_CARD, C_CARD_HI, hov[ITEM_DISC]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_DISC]));
             icon_disc(r, L.disc_card.x + 50, L.disc_card.y + 38, 24, disc_ok ? C_ACCENT : C_FAINT, C_CARD);
             float tx = L.disc_card.x + 96, tw = L.browse.x - tx - 16;
             text(r, "Game disc", tx, L.disc_card.y + 9, 14, C_MUTED);
@@ -1558,7 +1665,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             ellipsize(tmp, sizeof tmp, msg, 14, tw - 14, 0);
             text(r, tmp, tx + 14, L.disc_card.y + 53, 14, sc);
             FOCUS(ITEM_DISC, 12);
-            rrect(r, L.browse, 12, mix(C_TRACK, (SDL_Color){34, 48, 84, 255}, hov[ITEM_DISC]));
+            panel(r, L.browse, 10, mix(C_TRACK, (SDL_Color){16, 52, 80, 255}, hov[ITEM_DISC]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_DISC]));
             text_vc(r, "Browse" ELLIPSIS, L.browse.x + (L.browse.w - text_w("Browse" ELLIPSIS, 16, 0)) / 2, L.browse.y,
                     L.browse.h, 16, C_TEXT, 0);
 
@@ -1568,7 +1675,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 SDL_FRect card = row == 2 ? L.wide_card : row ? L.fps_card : L.display_card;
                 SDL_FRect seg = row == 2 ? L.wide_seg : row ? L.fps_seg : L.seg;
                 float pos = row == 2 ? wide_pos : row ? fps_pos : seg_pos;
-                rrect(r, card, 12, mix(C_CARD, C_CARD_HI, hov[item]));
+                panel(r, card, 10, mix(C_CARD, C_CARD_HI, hov[item]), mix(C_FRAME_DIM, C_FRAME, hov[item]));
                 text_vc(r, row == 2 ? "Aspect ratio" : row ? "Frame rate" : "Display", card.x + 24, card.y, card.h, 17, C_TEXT, 0);
                 if (row == 1) text_vc(r, "Experimental", card.x + 132, card.y, card.h, 13, C_FAINT, 0);
                 if (row == 2) text_vc(r, "16:9 widens the view", card.x + 140, card.y, card.h, 13, C_FAINT, 0);
@@ -1594,7 +1701,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 SDL_FRect card = row == 2 ? L.up_card : row ? L.aa_card : L.res_card;
                 SDL_FRect seg = row == 2 ? L.up_seg : row ? L.aa_seg : L.res_seg;
                 float pos = row == 2 ? up_pos : row ? aa_pos : res_pos;
-                rrect(r, card, 12, mix(C_CARD, C_CARD_HI, hov[item]));
+                panel(r, card, 10, mix(C_CARD, C_CARD_HI, hov[item]), mix(C_FRAME_DIM, C_FRAME, hov[item]));
                 text_vc(r, row == 2 ? "Textures" : row ? "Anti-aliasing" : "Resolution", card.x + 24, card.y, card.h, 17, C_TEXT, 0);
                 if (row == 2) snprintf(tmp, sizeof tmp, "%s", g_up ? "Upscaled (xBR)" : "Original");
                 else if (row) snprintf(tmp, sizeof tmp, "%s", g_aa ? "Smooths edges (MSAA)" : "Jagged edges");
@@ -1620,15 +1727,25 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             SDL_Color pc = disc_ok ? mix(C_ACCENT, C_ACCENT_HI, hov[ITEM_PLAY]) : (SDL_Color){30, 40, 66, 255};
             FOCUS(ITEM_PLAY, 16);
             rrect(r, L.play, 16, pc);
-            float pw = text_w("Play", 26, 0.4f);
-            text_ex(r, "Play", L.play.x + (L.play.w - pw) / 2, L.play.y + L.play.h / 2 - 26 * 0.56f, 26,
-                    disc_ok ? C_TEXT : C_FAINT, 0.4f, 1);
+            if (disc_ok) { /* a band of light that sweeps across now and then */
+                float sw = fmodf((float)now / 1800.0f, 1.6f) - 0.3f; /* -0.3 .. 1.3 */
+                if (sw > 0 && sw < 1) {
+                    float bx = L.play.x + sw * (L.play.w - 40) + 6;
+                    SDL_FPoint band[4] = {{bx + 14, L.play.y + 1}, {bx + 34, L.play.y + 1}, {bx + 20, L.play.y + L.play.h - 1}, {bx, L.play.y + L.play.h - 1}};
+                    poly(r, band, 4, alpha(C_TEXT, 0.22f));
+                }
+            }
+            float pw = text_w("PLAY", 26, 3.0f);
+            g_shear = 0.2f;
+            text_ex(r, "PLAY", L.play.x + (L.play.w - pw) / 2 - 20, L.play.y + L.play.h / 2 - 26 * 0.56f, 26,
+                    disc_ok ? C_TEXT : C_FAINT, 3.0f, 1);
+            g_shear = 0;
             if (disc_ok) badge(r, "START", L.play.x + L.play.w - 74, L.play.y + L.play.h / 2, (SDL_Color){200, 222, 255, 200}, 0);
             FOCUS(ITEM_MODS, 16);
-            rrect(r, L.mods, 16, mix(C_CARD, C_CARD_HI, hov[ITEM_MODS]));
+            panel(r, L.mods, 14, mix(C_CARD, C_CARD_HI, hov[ITEM_MODS]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_MODS]));
             text_vc(r, "Mods", L.mods.x + (L.mods.w - text_w("Mods", 18, 0)) / 2, L.mods.y, L.mods.h, 18, C_TEXT, 0);
             FOCUS(ITEM_QUIT, 16);
-            rrect(r, L.quit, 16, mix(C_CARD, C_CARD_HI, hov[ITEM_QUIT]));
+            panel(r, L.quit, 14, mix(C_CARD, C_CARD_HI, hov[ITEM_QUIT]), mix(C_FRAME_DIM, C_FRAME, hov[ITEM_QUIT]));
             text_vc(r, "Quit", L.quit.x + (L.quit.w - text_w("Quit", 18, 0)) / 2, L.quit.y, L.quit.h, 18, C_MUTED, 0);
 
             static const char *const h[] = {"A", "Select", "B", "Back", "#START", "Play", "#F11", "Fullscreen", "Y", "Update"};
@@ -1638,15 +1755,18 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             SDL_FRect bk = browse_back();
             rrect(r, bk, 12, mhover == -2 ? C_CARD_HI : C_CARD);
             text_vc(r, LARROW " Back", bk.x + 16, bk.y, bk.h, 15, C_TEXT, 0);
-            text_ex(r, "Mods", 64, 92, 30, C_TEXT, -0.2f, 1);
+            g_shear = 0.2f;
+            text_ex(r, "Mods", 62, 92, 30, C_TEXT, -0.2f, 1);
+            g_shear = 0;
+            hgradient(r, (SDL_FRect){64, 126, 240, 2}, alpha(C_RING, 0.9f), alpha(C_RING, 0));
             text(r, "Each mod is a folder in the mods folder, laid out like the disc's files. Lower in the list wins.", 64, 134, 15, C_MUTED);
             SDL_FRect list = browse_list();
-            rrect(r, list, 16, C_CARD);
+            panel(r, list, 16, C_CARD, C_FRAME);
             int rows = mods_rows(), n = mods_count();
             for (int k = 0; k < BROWSE_ROWS && mscroll + k < rows; k++) {
                 int i = mscroll + k;
                 SDL_FRect row = {list.x + 8, list.y + 8 + k * ROW_H, list.w - 16 - 10, ROW_H - 4};
-                if (i == msel && (focus_visible || mhover == i)) rrect(r, row, 10, focus_visible ? (SDL_Color){38, 56, 100, 255} : C_CARD_HI);
+                if (i == msel && (focus_visible || mhover == i)) rrect(r, row, 10, focus_visible ? (SDL_Color){16, 56, 86, 255} : C_CARD_HI);
                 if (i < n) {
                     int on = mods_on(i);
                     SDL_FRect sw = {row.x + 10, row.y + (row.h - 22) / 2, 44, 22}; /* the switch */
@@ -1663,25 +1783,34 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     text_vc(r, "Open the mods folder", row.x + 68, row.y, row.h, 17, C_TEXT, 0);
                 }
             }
-            if (!n) text(r, "No mods yet: put each mod in its own folder in the mods folder, then come back here.", 64, list.y + list.h + 12, 14, C_MUTED);
             char folder[1100];
             mods_folder(folder, sizeof folder);
-            ellipsize(tmp, sizeof tmp, folder, 14, VW - 128, 1);
-            text(r, tmp, 64, list.y + list.h + (n ? 12 : 34), 14, C_FAINT);
+            if (!n) { /* no mods: what to do, inside the list (under the folder row) */
+                float ny = list.y + 8 + ROW_H * (rows ? rows : 0) + 14;
+                text(r, "No mods yet: put each mod in its own folder in the mods folder, then come back here.", list.x + 20, ny, 14, C_MUTED);
+                ellipsize(tmp, sizeof tmp, folder, 14, list.w - 40, 1);
+                text(r, tmp, list.x + 20, ny + 22, 14, C_FAINT);
+            } else {
+                ellipsize(tmp, sizeof tmp, folder, 14, VW - 128, 1);
+                text(r, tmp, 64, list.y + list.h + 10, 14, C_FAINT);
+            }
             static const char *const h[] = {"A", "On / Off", "#LB/RB", "Move", "B", "Back", "#START", "Play"};
             hints(r, h, disc_ok ? 8 : 6);
         } else if (screen == SCREEN_NET) {
             SDL_FRect bk = browse_back();
             rrect(r, bk, 12, C_CARD);
             text_vc(r, LARROW " Back", bk.x + 16, bk.y, bk.h, 15, C_TEXT, 0);
-            text_ex(r, "Play over the network", 64, 92, 30, C_TEXT, -0.2f, 1);
+            g_shear = 0.2f;
+            text_ex(r, "Play over the network", 62, 92, 30, C_TEXT, -0.2f, 1);
+            g_shear = 0;
+            hgradient(r, (SDL_FRect){64, 126, 240, 2}, alpha(C_RING, 0.9f), alpha(C_RING, 0));
             text(r, "Everyone plays from their own copy of the game, on the same local network.", 64, 134, 15, C_MUTED);
             char nmsg[200];
             int ns = netplay_status(nmsg, sizeof nmsg);
             float ring_k = 3.0f + 0.8f * sinf((float)now / 260.0f);
             /* host */
             SDL_FRect hc = net_host_card(), seg = net_players_seg(), hb = net_host_btn();
-            rrect(r, hc, 16, net_sel == 0 && !net_busy ? C_CARD_HI : C_CARD);
+            panel(r, hc, 16, net_sel == 0 && !net_busy ? C_CARD_HI : C_CARD, C_FRAME);
             text_ex(r, "Host a game", 88, 184, 18, C_TEXT, 0, 1);
             text_vc(r, "Players", 88, seg.y, seg.h, 15, C_MUTED, 0);
             rrect(r, seg, 12, C_TRACK);
@@ -1701,7 +1830,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             text(r, tmp, 88, 260, 14, C_MUTED);
             /* join */
             SDL_FRect jc = net_join_card(), af = net_addr_field(), jb = net_join_btn();
-            rrect(r, jc, 16, net_sel == 1 && !net_busy ? C_CARD_HI : C_CARD);
+            panel(r, jc, 16, net_sel == 1 && !net_busy ? C_CARD_HI : C_CARD, C_FRAME);
             text_ex(r, "Join a game", 88, 312, 18, C_TEXT, 0, 1);
             rrect(r, af, 10, C_TRACK);
             if (g_net_addr[0]) {
@@ -1735,16 +1864,19 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             SDL_FRect bk = browse_back();
             rrect(r, bk, 12, bhover == -2 ? C_CARD_HI : C_CARD);
             text_vc(r, LARROW " Back", bk.x + 16, bk.y, bk.h, 15, C_TEXT, 0);
-            text_ex(r, "Choose your game disc", 64, 92, 30, C_TEXT, -0.2f, 1);
+            g_shear = 0.2f;
+            text_ex(r, "Choose your game disc", 62, 92, 30, C_TEXT, -0.2f, 1);
+            g_shear = 0;
+            hgradient(r, (SDL_FRect){64, 126, 240, 2}, alpha(C_RING, 0.9f), alpha(C_RING, 0));
             ellipsize(tmp, sizeof tmp, g_cwd[0] ? g_cwd : "Places", 15, VW - 128, 1);
             text(r, tmp, 64, 134, 15, C_MUTED);
             SDL_FRect list = browse_list();
-            rrect(r, list, 16, C_CARD);
+            panel(r, list, 16, C_CARD, C_FRAME);
             for (int k = 0; k < BROWSE_ROWS && scroll + k < g_nentries; k++) {
                 int i = scroll + k;
                 Entry *en = &g_entries[i];
                 SDL_FRect row = {list.x + 8, list.y + 8 + k * ROW_H, list.w - 16 - 10, ROW_H - 4};
-                if (i == bsel && (focus_visible || bhover == i)) rrect(r, row, 10, focus_visible ? (SDL_Color){38, 56, 100, 255} : C_CARD_HI);
+                if (i == bsel && (focus_visible || bhover == i)) rrect(r, row, 10, focus_visible ? (SDL_Color){16, 56, 86, 255} : C_CARD_HI);
                 float iy = row.y + row.h / 2;
                 SDL_Color tc = C_TEXT;
                 const char *tag = "";
@@ -1781,7 +1913,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             SDL_SetRenderDrawColor(r, 2, 4, 10, 170);
             SDL_RenderFillRectF(r, &(SDL_FRect){0, 0, VW, VH});
             SDL_FRect box = {VW / 2 - 230, VH / 2 - 60, 460, 120};
-            rrect(r, box, 18, C_CARD);
+            panel(r, box, 18, C_CARD, C_FRAME);
             const char *a = "Choose your disc image", *b = "in the file dialog that opened.";
             text_ex(r, a, box.x + (box.w - text_w(a, 22, 0)) / 2, box.y + 30, 22, C_TEXT, 0, 1);
             text(r, b, box.x + (box.w - text_w(b, 16, 0)) / 2, box.y + 66, 16, C_MUTED);
