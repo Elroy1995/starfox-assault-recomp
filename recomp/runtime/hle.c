@@ -1106,6 +1106,53 @@ static void cull_margin(Ctx *c) {
     wr32(cam + 0xA0, f2u(-cs));
 }
 
+/* Draw distance. The draw functions also cull an object whose bounding sphere is farther from the camera
+ * than the cull distance at 0x80385DD4 (fn_80068C7C: x^2+y^2+z^2 against (that + the radius)^2); an object
+ * not drawn can't be locked onto either. fn_80072930 copies that distance from the view's entry in a table
+ * (0x802BD060, per port; fn_80071E58 fills it with the stage's view distance times the scale at 0x80385B00:
+ * ~535-604 in Mission 2's first part) just before each view is drawn. Here it's multiplied afterwards by
+ * g_draw_distance (SFA_DRAW_DISTANCE=<factor>; 1 = the game's own). */
+double g_draw_distance = 1.0;
+int rt_skip_80072930(Ctx *c) {
+    static int inside, env = -1;
+    if (env < 0) {
+        env = getenv("SFA_DRAW_DISTANCE") != NULL;
+        if (env) g_draw_distance = atof(getenv("SFA_DRAW_DISTANCE"));
+    }
+    if (inside || !(g_draw_distance > 1.0)) return 0;
+    inside = 1;
+    rt_call(c, 0x80072930u);
+    inside = 0;
+    wr32(0x80385DD4u, f2u((float)(u2f(rd32(0x80385DD4u)) * g_draw_distance)));
+    return 1;
+}
+
+/* (testing) SFA_DRAW_DISTANCE_LOG=1: every 5 s, how many culling tests (fn_80068C7C: r3 the position, f1 the
+ * radius; the camera at 0x80385190, its position at +0x50) had the object farther than the cull distance in
+ * use, and how many of those would be within the game's own one times 3. */
+void rt_hook_80068C7C(Ctx *c) {
+    static int on = -1;
+    static unsigned long tests, far, far3;
+    static uint64_t next;
+    if (on < 0) on = getenv("SFA_DRAW_DISTANCE_LOG") != NULL;
+    if (!on || !ppc_is_ram(c->r[3])) return;
+    uint32_t cam = rd32(0x80385190u);
+    if (!ppc_is_ram(cam)) return;
+    double dx = u2f(rd32(c->r[3])) - u2f(rd32(cam + 0x50)), dy = u2f(rd32(c->r[3] + 4)) - u2f(rd32(cam + 0x54)),
+           dz = u2f(rd32(c->r[3] + 8)) - u2f(rd32(cam + 0x58));
+    double d = sqrt(dx * dx + dy * dy + dz * dz) - c->f[1].ps0, lim = u2f(rd32(0x80385DD4u));
+    double own = lim / (g_draw_distance > 1.0 ? g_draw_distance : 1.0);
+    tests++;
+    if (d > own) { far++; if (d <= own * 3) far3++; }
+    if (rt_timebase() >= next) {
+        if (next) printf("[draw] %lu culling tests: %lu beyond the game's draw distance (%.0f), %lu of them within 3x; "
+                         "in use %.0f\n", tests, far, own, far3, lim);
+        fflush(stdout);
+        tests = far = far3 = 0;
+        next = rt_timebase() + 5ull * 40500000ull;
+    }
+}
+
 void rt_hook_8015F068(Ctx *c) {
     if (c->lr == 0x800184C8u) { cull_margin(c); return; }
     static int on = -1;
@@ -1151,13 +1198,13 @@ static void widen_projection(Ctx *c) {
 static void proj_debug(Ctx *c, const char *which) {
     static int dbg = -1; static uint32_t seen[64]; static int n;
     if (dbg < 0) dbg = getenv("SFA_PROJ_DEBUG") != NULL;
-    if (!dbg || g_game_state != 22) return;
+    if (!dbg || (g_game_state != 22 && g_game_state != 16)) return;
     uint32_t key = c->lr ^ ((uint32_t)which[0] << 24);
     for (int i = 0; i < n; i++) if (seen[i] == key) return;
     if (n < 64) seen[n++] = key;
     uint32_t cam = rd32(0x80385190u);
-    printf("[proj] %s from %08x fov %d f1 %.3f cam w %.0f%s", which, c->lr, (int)(int32_t)c->r[3], c->f[1].ps0,
-           ppc_is_ram(cam) ? u2f(rd32(cam + 0x18)) : -1.0f, "\n");
+    printf("[proj] %s from %08x fov %d f1 %.3f near %.2f far %.0f cam w %.0f%s", which, c->lr, (int)(int32_t)c->r[3],
+           c->f[1].ps0, c->f[2].ps0, c->f[3].ps0, ppc_is_ram(cam) ? u2f(rd32(cam + 0x18)) : -1.0f, "\n");
     fflush(stdout);
 }
 void rt_hook_801803D0(Ctx *c) {

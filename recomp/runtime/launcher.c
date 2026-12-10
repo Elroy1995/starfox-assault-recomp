@@ -556,6 +556,7 @@ static int g_res;   /* internal resolution: 1-4 times the console's, 0 Auto (fro
 static const int k_res_value[5] = {1, 2, 3, 4, 0};
 static int res_index(int v) { for (int i = 0; i < 5; i++) if (k_res_value[i] == v) return i; return 4; }
 static int g_coop;  /* story co-op: 1 a second player (controller 2) joins the story missions on foot */
+static int g_far;   /* draw distance: 1 far (objects drawn 3 times as far away) */
 static int g_check_updates = 1; /* look for a newer release on GitHub when the start screen opens */
 static char g_net_addr[256];    /* Online: the last address joined */
 static int g_net_players = 2;   /* Online: players when hosting */
@@ -574,6 +575,7 @@ static void load_settings(void) {
         else if (!strncmp(line, "msaa=", 5)) g_aa = k_aa_value[aa_index(atoi(line + 5))];
         else if (!strncmp(line, "res=", 4)) { g_res = atoi(line + 4); if (g_res < 0 || g_res > 4) g_res = 0; }
         else if (!strncmp(line, "coop=", 5)) g_coop = atoi(line + 5) != 0;
+        else if (!strncmp(line, "draw_far=", 9)) g_far = atoi(line + 9) != 0;
         else if (!strncmp(line, "check_updates=", 14)) g_check_updates = atoi(line + 14) != 0;
         else if (!strncmp(line, "net_addr=", 9)) snprintf(g_net_addr, sizeof g_net_addr, "%s", line + 9);
         else if (!strncmp(line, "net_players=", 12)) { g_net_players = atoi(line + 12); if (g_net_players < 2 || g_net_players > 4) g_net_players = 2; }
@@ -585,8 +587,8 @@ static void save_settings(void) {
     MKDIR("user");
     FILE *f = fopen("user/launcher.cfg", "w");
     if (!f) return;
-    fprintf(f, "disc=%s\nfullscreen=%d\nfps60=%d\nwidescreen=%d\nres=%d\nmsaa=%d\ntex_upscale=%d\ncoop=%d\ncheck_updates=%d\nnet_addr=%s\nnet_players=%d\n",
-            g_disc, g_fullscreen, g_fps60, g_wide, g_res, g_aa, g_up, g_coop, g_check_updates, g_net_addr, g_net_players);
+    fprintf(f, "disc=%s\nfullscreen=%d\nfps60=%d\nwidescreen=%d\nres=%d\nmsaa=%d\ntex_upscale=%d\ncoop=%d\ndraw_far=%d\ncheck_updates=%d\nnet_addr=%s\nnet_players=%d\n",
+            g_disc, g_fullscreen, g_fps60, g_wide, g_res, g_aa, g_up, g_coop, g_far, g_check_updates, g_net_addr, g_net_players);
     fclose(f);
 }
 
@@ -615,6 +617,12 @@ int launcher_widescreen(void) {
 }
 
 /* The saved story co-op choice: 1 two players. */
+/* The saved draw distance: 1 far. */
+int launcher_draw_far(void) {
+    load_settings();
+    return g_far;
+}
+
 int launcher_coop(void) {
     load_settings();
     return g_coop;
@@ -919,7 +927,7 @@ static int in_game_mode(void) {
 enum { SCREEN_MAIN, SCREEN_BROWSE, SCREEN_NET, SCREEN_MODS };
 /* The Online button (LAN netplay) is hidden for now; the page and netplay.c stay. */
 #define SHOW_ONLINE 0
-enum { ITEM_DISC, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_COOP, ITEM_PLAY, ITEM_MODS, ITEM_ONLINE, ITEM_QUIT, ITEM_COUNT };
+enum { ITEM_DISC, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_PLAY, ITEM_MODS, ITEM_ONLINE, ITEM_QUIT, ITEM_COUNT };
 /* the Mods page (mods.c): the folders in user/mods, each on or off, in order */
 void mods_scan(void), mods_save(void), mods_set(int i, int on), mods_folder(char *out, size_t n), mods_open_folder(void);
 int mods_count(void), mods_on(int i), mods_files(int i), mods_move(int i, int dir);
@@ -1015,17 +1023,17 @@ static void draw_update_banner(SDL_Renderer *r, Uint32 now) {
 }
 
 /* Main-screen layout (logical 960x600). */
-typedef struct { SDL_FRect disc_card, browse, display_card, seg, fps_card, fps_seg, wide_card, wide_seg, res_card, res_seg, aa_card, aa_seg, up_card, up_seg, coop_card, coop_seg, play, mods, online, quit; } Layout;
+typedef struct { SDL_FRect disc_card, browse, display_card, seg, fps_card, fps_seg, wide_card, wide_seg, res_card, res_seg, aa_card, aa_seg, up_card, up_seg, dist_card, dist_seg, coop_card, coop_seg, play, mods, online, quit; } Layout;
 static Layout main_layout(void) {
     Layout L;
     L.disc_card = (SDL_FRect){64, 190, 560, 76};
     L.browse = (SDL_FRect){64 + 560 - 22 - 124, 190 + 18, 124, 40};
-    SDL_FRect *cards[7] = {&L.display_card, &L.fps_card, &L.wide_card, &L.res_card, &L.aa_card, &L.up_card, &L.coop_card};
-    SDL_FRect *segs[7] = {&L.seg, &L.fps_seg, &L.wide_seg, &L.res_seg, &L.aa_seg, &L.up_seg, &L.coop_seg};
-    for (int i = 0; i < 7; i++) { /* the settings rows */
-        float y = 272 + i * 34.0f;
-        *cards[i] = (SDL_FRect){64, y, 560, 31};
-        *segs[i] = (SDL_FRect){64 + 560 - 5 - 250, y + 3, 250, 25};
+    SDL_FRect *cards[8] = {&L.display_card, &L.fps_card, &L.wide_card, &L.res_card, &L.aa_card, &L.up_card, &L.dist_card, &L.coop_card};
+    SDL_FRect *segs[8] = {&L.seg, &L.fps_seg, &L.wide_seg, &L.res_seg, &L.aa_seg, &L.up_seg, &L.dist_seg, &L.coop_seg};
+    for (int i = 0; i < 8; i++) { /* the settings rows */
+        float y = 271 + i * 30.0f;
+        *cards[i] = (SDL_FRect){64, y, 560, 27};
+        *segs[i] = (SDL_FRect){64 + 560 - 5 - 250, y + 2, 250, 23};
     }
     L.play = (SDL_FRect){64, 512, 300, 46};
     L.mods = (SDL_FRect){64 + 312, 512, 112, 46};
@@ -1035,7 +1043,7 @@ static Layout main_layout(void) {
 }
 static SDL_FRect item_rect(const Layout *L, int item) {
     return item == ITEM_DISC ? L->browse : item == ITEM_DISPLAY ? L->seg : item == ITEM_FPS ? L->fps_seg
-         : item == ITEM_WIDE ? L->wide_seg : item == ITEM_RES ? L->res_seg : item == ITEM_AA ? L->aa_seg : item == ITEM_UP ? L->up_seg : item == ITEM_COOP ? L->coop_seg : item == ITEM_PLAY ? L->play : item == ITEM_MODS ? L->mods : item == ITEM_ONLINE ? L->online : L->quit;
+         : item == ITEM_WIDE ? L->wide_seg : item == ITEM_RES ? L->res_seg : item == ITEM_AA ? L->aa_seg : item == ITEM_UP ? L->up_seg : item == ITEM_DIST ? L->dist_seg : item == ITEM_COOP ? L->coop_seg : item == ITEM_PLAY ? L->play : item == ITEM_MODS ? L->mods : item == ITEM_ONLINE ? L->online : L->quit;
 }
 
 /* the Online page (logical 960x600) */
@@ -1174,7 +1182,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
     int screen = SCREEN_MAIN, sel = disc_ok ? ITEM_PLAY : ITEM_DISC, bsel = 0, scroll = 0, result = 0;
     int stick_held = 0, msg_ok = disc_ok, dialog_open = 0, pad_input = 0, focus_visible = 0, hover = -1, bhover = -1;
     float hov[ITEM_COUNT] = {0}, seg_pos = g_fullscreen ? 1.0f : 0.0f, fps_pos = g_fps60 ? 1.0f : 0.0f, fade = 0;
-    float res_pos = (float)res_index(g_res), wide_pos = g_wide ? 1.0f : 0.0f, coop_pos = g_coop ? 1.0f : 0.0f, aa_pos = (float)aa_index(g_aa), up_pos = (float)up_index(g_up);
+    float res_pos = (float)res_index(g_res), wide_pos = g_wide ? 1.0f : 0.0f, coop_pos = g_coop ? 1.0f : 0.0f, dist_pos = g_far ? 1.0f : 0.0f, aa_pos = (float)aa_index(g_aa), up_pos = (float)up_index(g_up);
     int net_sel = 0, net_busy = 0, net_hover = -1; /* Online page: row 0 host, 1 join */
     int msel = 0, mscroll = 0, mhover = -1; /* Mods page: the row chosen (the last row opens the folder) */
     #define mods_rows() (mods_count() + (in_game_mode() ? 0 : 1))
@@ -1202,7 +1210,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
         } while (0)
 
     for (int running = 1; running;) {
-        int move = 0, side = 0, act = 0, back = 0, play = 0, clicked = -1, wheel = 0, seg_click = -1, fps_click = -1, res_click = -1, wide_click = -1, coop_click = -1, aa_click = -1, up_click = -1, update = 0;
+        int move = 0, side = 0, act = 0, back = 0, play = 0, clicked = -1, wheel = 0, seg_click = -1, fps_click = -1, res_click = -1, wide_click = -1, coop_click = -1, dist_click = -1, aa_click = -1, up_click = -1, update = 0;
         int bksp = 0, net_click = -1, players_click = -1;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -1300,6 +1308,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     else if (inside(L.res_card, mx, my)) hit = ITEM_RES;
                     else if (inside(L.aa_card, mx, my)) hit = ITEM_AA;
                     else if (inside(L.up_card, mx, my)) hit = ITEM_UP;
+                    else if (inside(L.dist_card, mx, my)) hit = ITEM_DIST;
                     else if (inside(L.coop_card, mx, my)) hit = ITEM_COOP;
                     else if (inside(L.play, mx, my)) hit = ITEM_PLAY;
                     else if (inside(L.mods, mx, my)) hit = ITEM_MODS;
@@ -1310,6 +1319,8 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                         seg_click = inside(L.seg, mx, my) ? (mx >= L.seg.x + L.seg.w / 2) : !g_fullscreen;
                     if (hit == ITEM_FPS && e.type == SDL_MOUSEBUTTONDOWN)
                         fps_click = inside(L.fps_seg, mx, my) ? (mx >= L.fps_seg.x + L.fps_seg.w / 2) : !g_fps60;
+                    if (hit == ITEM_DIST && e.type == SDL_MOUSEBUTTONDOWN)
+                        dist_click = inside(L.dist_seg, mx, my) ? (mx >= L.dist_seg.x + L.dist_seg.w / 2) : !g_far;
                     if (hit == ITEM_COOP && e.type == SDL_MOUSEBUTTONDOWN)
                         coop_click = inside(L.coop_seg, mx, my) ? (mx >= L.coop_seg.x + L.coop_seg.w / 2) : !g_coop;
                     if (hit == ITEM_WIDE && e.type == SDL_MOUSEBUTTONDOWN)
@@ -1429,11 +1440,12 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
         }
 
         if (screen == SCREEN_MAIN && !dialog_open) {
-            if (clicked >= 0) { sel = clicked; act = (clicked != ITEM_DISPLAY || seg_click < 0) && (clicked != ITEM_FPS || fps_click < 0) && (clicked != ITEM_RES || res_click < 0) && (clicked != ITEM_WIDE || wide_click < 0) && (clicked != ITEM_AA || aa_click < 0) && (clicked != ITEM_UP || up_click < 0) && (clicked != ITEM_COOP || coop_click < 0); }
+            if (clicked >= 0) { sel = clicked; act = (clicked != ITEM_DISPLAY || seg_click < 0) && (clicked != ITEM_FPS || fps_click < 0) && (clicked != ITEM_RES || res_click < 0) && (clicked != ITEM_WIDE || wide_click < 0) && (clicked != ITEM_AA || aa_click < 0) && (clicked != ITEM_UP || up_click < 0) && (clicked != ITEM_COOP || coop_click < 0) && (clicked != ITEM_DIST || dist_click < 0); }
             if (up_click >= 0 && up_click < 3 && k_up_value[up_click] != g_up) { g_up = k_up_value[up_click]; save_settings(); }
             if (aa_click >= 0 && aa_click < 4 && k_aa_value[aa_click] != g_aa) { g_aa = k_aa_value[aa_click]; save_settings(); }
             if (wide_click >= 0 && wide_click != g_wide) { g_wide = wide_click; save_settings(); }
             if (coop_click >= 0 && coop_click != g_coop) { g_coop = coop_click; save_settings(); }
+            if (dist_click >= 0 && dist_click != g_far) { g_far = dist_click; save_settings(); }
             if (res_click >= 0 && res_click < 5 && k_res_value[res_click] != g_res) { g_res = k_res_value[res_click]; save_settings(); }
             if (fps_click >= 0 && fps_click != g_fps60) { g_fps60 = fps_click; save_settings(); }
             if (seg_click >= 0 && seg_click != g_fullscreen) {
@@ -1442,10 +1454,10 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 save_settings();
             }
             if (move) { /* rows: disc, display, frame rate, resolution, then play | quit */
-                static const int rows[9] = {ITEM_DISC, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_COOP, ITEM_PLAY};
-                int row = 8;
-                for (int i = 0; i < 8; i++) if (rows[i] == sel) row = i;
-                sel = rows[(row + (move > 0 ? 1 : 8)) % 9];
+                static const int rows[10] = {ITEM_DISC, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_PLAY};
+                int row = 9;
+                for (int i = 0; i < 9; i++) if (rows[i] == sel) row = i;
+                sel = rows[(row + (move > 0 ? 1 : 9)) % 10];
             }
             if (side) {
                 if (sel == ITEM_DISPLAY && (side > 0) != g_fullscreen) {
@@ -1457,6 +1469,9 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     save_settings();
                 } else if (sel == ITEM_WIDE && (side > 0) != g_wide) {
                     g_wide = side > 0;
+                    save_settings();
+                } else if (sel == ITEM_DIST && (side > 0) != g_far) {
+                    g_far = side > 0;
                     save_settings();
                 } else if (sel == ITEM_COOP && (side > 0) != g_coop) {
                     g_coop = side > 0;
@@ -1500,6 +1515,10 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     break;
                 case ITEM_WIDE:
                     g_wide = !g_wide;
+                    save_settings();
+                    break;
+                case ITEM_DIST:
+                    g_far = !g_far;
                     save_settings();
                     break;
                 case ITEM_COOP:
@@ -1663,6 +1682,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             fps_pos = approach(fps_pos, g_fps60 ? 1.0f : 0.0f, dt, 16);
             wide_pos = approach(wide_pos, g_wide ? 1.0f : 0.0f, dt, 16);
             coop_pos = approach(coop_pos, g_coop ? 1.0f : 0.0f, dt, 16);
+            dist_pos = approach(dist_pos, g_far ? 1.0f : 0.0f, dt, 16);
             aa_pos = approach(aa_pos, (float)aa_index(g_aa), dt, 16);
             up_pos = approach(up_pos, (float)up_index(g_up), dt, 16);
             res_pos = approach(res_pos, (float)res_index(g_res), dt, 16);
@@ -1690,22 +1710,23 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     L.browse.h, 16, C_TEXT, 0);
 
             /* display and frame-rate cards, each with a sliding switch */
-            for (int row = 0; row < 4; row++) { /* (row 3: story co-op, at the bottom) */
-                int item = row == 3 ? ITEM_COOP : row == 2 ? ITEM_WIDE : row ? ITEM_FPS : ITEM_DISPLAY;
-                SDL_FRect card = row == 3 ? L.coop_card : row == 2 ? L.wide_card : row ? L.fps_card : L.display_card;
-                SDL_FRect seg = row == 3 ? L.coop_seg : row == 2 ? L.wide_seg : row ? L.fps_seg : L.seg;
-                float pos = row == 3 ? coop_pos : row == 2 ? wide_pos : row ? fps_pos : seg_pos;
+            for (int row = 0; row < 5; row++) { /* (rows 3 and 4: story co-op and draw distance, at the bottom) */
+                int item = row == 4 ? ITEM_DIST : row == 3 ? ITEM_COOP : row == 2 ? ITEM_WIDE : row ? ITEM_FPS : ITEM_DISPLAY;
+                SDL_FRect card = row == 4 ? L.dist_card : row == 3 ? L.coop_card : row == 2 ? L.wide_card : row ? L.fps_card : L.display_card;
+                SDL_FRect seg = row == 4 ? L.dist_seg : row == 3 ? L.coop_seg : row == 2 ? L.wide_seg : row ? L.fps_seg : L.seg;
+                float pos = row == 4 ? dist_pos : row == 3 ? coop_pos : row == 2 ? wide_pos : row ? fps_pos : seg_pos;
                 panel(r, card, 10, mix(C_CARD, C_CARD_HI, hov[item]), mix(C_FRAME_DIM, C_FRAME, hov[item]));
-                text_vc(r, row == 3 ? "Story co-op" : row == 2 ? "Aspect ratio" : row ? "Frame rate" : "Display", card.x + 24, card.y, card.h, 17, C_TEXT, 0);
+                text_vc(r, row == 4 ? "Draw distance" : row == 3 ? "Story co-op" : row == 2 ? "Aspect ratio" : row ? "Frame rate" : "Display", card.x + 24, card.y, card.h, 17, C_TEXT, 0);
                 if (row == 1) text_vc(r, "Experimental", card.x + 132, card.y, card.h, 13, C_FAINT, 0);
                 if (row == 2) text_vc(r, "16:9 widens the view", card.x + 140, card.y, card.h, 13, C_FAINT, 0);
                 if (row == 3) text_vc(r, "Controller 2 joins on foot", card.x + 140, card.y, card.h, 13, C_FAINT, 0);
+                if (row == 4) text_vc(r, "Far enemies stay in view", card.x + 156, card.y, card.h, 13, C_FAINT, 0);
                 FOCUS(item, 12);
                 rrect(r, seg, 10, C_TRACK);
                 SDL_FRect knob = {seg.x + 4 + pos * (seg.w / 2 - 4), seg.y + 4, seg.w / 2 - 4, seg.h - 8};
                 rrect(r, knob, 7, C_ACCENT);
-                const char *opt[2] = {row == 3 ? "Off" : row == 2 ? "4:3" : row ? "Original" : "Window",
-                                      row == 3 ? "2 players" : row == 2 ? "16:9" : row ? "60 fps" : "Fullscreen"};
+                const char *opt[2] = {row == 4 ? "Normal" : row == 3 ? "Off" : row == 2 ? "4:3" : row ? "Original" : "Window",
+                                      row == 4 ? "Far" : row == 3 ? "2 players" : row == 2 ? "16:9" : row ? "60 fps" : "Fullscreen"};
                 for (int k = 0; k < 2; k++) {
                     float cx = seg.x + seg.w / 4 + k * seg.w / 2, w = text_w(opt[k], 15, 0);
                     float on = k ? pos : 1 - pos;

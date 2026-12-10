@@ -120,6 +120,13 @@ entry GXInitTexObj
 # after storing the view's field of view and shape; in widescreen hle.c widens them there, so the game's
 # projection and its object culling both cover the whole 16:9 picture.
 entry fn_8015F068
+# fn_80072930: before a view is drawn, copies its draw distance (per-view table 0x802BD060, set from the
+# stage's view distance by fn_80071E58) into the cull distance 0x80385DD4 that the draw functions
+# (fn_80068C7C and its like) compare each object's distance with. hle.c scales it (draw distance).
+skip fn_80072930
+# fn_80068C7C(position, ..., f1 radius): the draw functions' culling test (side planes, then distance).
+# (testing) SFA_DRAW_DISTANCE_LOG=1 counts objects beyond the draw distance (hle.c).
+entry fn_80068C7C
 # fn_801803D0: builds the graphics library's 3D projection (angle, shape, near, far), which the game draws
 # with. In widescreen hle.c widens the gameplay and cutscene cameras' projections there, so the level and its
 # objects are drawn (and kept) across the whole 16:9 picture.

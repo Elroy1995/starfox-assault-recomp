@@ -1218,6 +1218,7 @@ int main(int argc, char **argv) {
     }
     if (!testing && !run_selftest) g_force_60fps = launcher_fps60(); /* the saved choice, with or without the start screen */
     if (!testing && !run_selftest) { extern int g_coop_setting; g_coop_setting = launcher_coop(); } /* SFA_COOP wins (coop.c) */
+    if (!testing && !run_selftest && launcher_draw_far()) { extern double g_draw_distance; g_draw_distance = 3.0; } /* SFA_DRAW_DISTANCE wins (hle.c) */
     if (!testing && !run_selftest) video_set_res_scale(launcher_res_scale()); /* SFA_RES_SCALE wins (video.c) */
     if (!testing && !run_selftest) g_widescreen = launcher_widescreen();
     if (!testing && !run_selftest) video_set_msaa(launcher_msaa()); /* SFA_MSAA wins (video.c) */
