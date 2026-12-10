@@ -581,6 +581,7 @@ static int g_res;   /* internal resolution: 1-4 times the console's, 0 Auto (fro
 /* the resolution switch's five positions, left to right */
 static const int k_res_value[5] = {1, 2, 3, 4, 0};
 static int res_index(int v) { for (int i = 0; i < 5; i++) if (k_res_value[i] == v) return i; return 4; }
+#define SHOW_COOP 0 /* story co-op: on hold until Mission 3 works (SFA_COOP=1 still turns it on for tests) */
 static int g_coop;  /* story co-op: 1 a second player (controller 2) joins the story missions on foot */
 static int g_far;   /* draw distance: 1 far (objects drawn 3 times as far away) */
 static int g_lang;  /* the European disc's language: 0 English, 1 German, 2 French, 3 Spanish, 4 Italian */
@@ -660,7 +661,7 @@ int launcher_draw_far(void) {
 
 int launcher_coop(void) {
     load_settings();
-    return g_coop;
+    return SHOW_COOP && g_coop;
 }
 
 /* The saved internal resolution: 1-4 times, 0 Auto. */
@@ -1346,7 +1347,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     else if (inside(L.aa_card, mx, my)) hit = ITEM_AA;
                     else if (inside(L.up_card, mx, my)) hit = ITEM_UP;
                     else if (inside(L.dist_card, mx, my)) hit = ITEM_DIST;
-                    else if (inside(L.coop_card, mx, my)) hit = ITEM_COOP;
+                    else if (SHOW_COOP && inside(L.coop_card, mx, my)) hit = ITEM_COOP;
                     else if (inside(L.play, mx, my)) hit = ITEM_PLAY;
                     else if (inside(L.mods, mx, my)) hit = ITEM_MODS;
                     else if (inside(L.quit, mx, my)) hit = ITEM_QUIT;
@@ -1496,6 +1497,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 for (int i = 0; i < 10; i++) if (rows[i] == sel) row = i;
                 row = (row + (move > 0 ? 1 : 10)) % 11;
                 if (rows[row] == ITEM_LANG && !g_disc_pal) row = (row + (move > 0 ? 1 : 10)) % 11; /* (European disc only) */
+                if (rows[row] == ITEM_COOP && !SHOW_COOP) row = (row + (move > 0 ? 1 : 10)) % 11;
                 sel = rows[row];
             }
             if (side) {
@@ -1764,6 +1766,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
 
             /* display and frame-rate cards, each with a sliding switch */
             for (int row = 0; row < 5; row++) { /* (rows 3 and 4: story co-op and draw distance, at the bottom) */
+                if (row == 3 && !SHOW_COOP) continue;
                 int item = row == 4 ? ITEM_DIST : row == 3 ? ITEM_COOP : row == 2 ? ITEM_WIDE : row ? ITEM_FPS : ITEM_DISPLAY;
                 SDL_FRect card = row == 4 ? L.dist_card : row == 3 ? L.coop_card : row == 2 ? L.wide_card : row ? L.fps_card : L.display_card;
                 SDL_FRect seg = row == 4 ? L.dist_seg : row == 3 ? L.coop_seg : row == 2 ? L.wide_seg : row ? L.fps_seg : L.seg;
