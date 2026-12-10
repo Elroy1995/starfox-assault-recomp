@@ -1,0 +1,171 @@
+# See config.example.yml for documentation.
+# Star Fox: Assault (Europe) - GF7P01
+object_base: orig/GF7P01
+object: sys/main.dol
+hash: 1c26cbe461a0ded7e063cb03d081de5cba403d43
+symbols: config/GF7P01/symbols.txt
+splits: config/GF7P01/splits.txt
+# CodeWarrior for GameCube 2.6/2.7 assumed (2004 build); verify once code matches.
+mw_comment_version: 10
+detect_objects: true
+detect_strings: true
+write_asm: true
+
+modules:
+- object: files/m0.rel
+  hash: 731a164071ba8d994ec325be27342cc705957bc8
+  symbols: config/GF7P01/m0/symbols.txt
+  splits: config/GF7P01/m0/splits.txt
+  links: []
+# m009.rel is excluded: the game never loads it, and 72 of its DOL relocations point
+# past the end of this main.dol (0x803C1898+), so it was built against an older DOL.
+- object: files/m1.rel
+  hash: f89f89cfd64cc5a6b0ada49df321187ae87ecbf3
+  symbols: config/GF7P01/m1/symbols.txt
+  splits: config/GF7P01/m1/splits.txt
+  links: []
+- object: files/m10.rel
+  hash: 75a5c3bca5c6e4509433e34b0d13a466fcd9ecdb
+  symbols: config/GF7P01/m10/symbols.txt
+  splits: config/GF7P01/m10/splits.txt
+  links: []
+- object: files/m2.rel
+  hash: f07b38d1ca0c74c41118c0468175d7664fbd4918
+  symbols: config/GF7P01/m2/symbols.txt
+  splits: config/GF7P01/m2/splits.txt
+  links: [m4]
+- object: files/m3.rel
+  hash: cfda5a5fea9b5ca3dd6b0b8baca89a8e258407b2
+  symbols: config/GF7P01/m3/symbols.txt
+  splits: config/GF7P01/m3/splits.txt
+  links: [m4]
+- object: files/m4.rel
+  hash: 8a5080443a1a72b07f881c4bb4090d15248d76e8
+  symbols: config/GF7P01/m4/symbols.txt
+  splits: config/GF7P01/m4/splits.txt
+  links: []
+- object: files/m5.rel
+  hash: 6df59ecf1b13a0a2dce6bb2a77328e325c08650a
+  symbols: config/GF7P01/m5/symbols.txt
+  splits: config/GF7P01/m5/splits.txt
+  links: [m4]
+- object: files/m6.rel
+  hash: 551e57a4e0dcd93eb50667c357ad787ff88cc276
+  symbols: config/GF7P01/m6/symbols.txt
+  splits: config/GF7P01/m6/splits.txt
+  links: []
+- object: files/m7.rel
+  hash: 0befbe6a64ff563283db638143882c7277bf335e
+  symbols: config/GF7P01/m7/symbols.txt
+  splits: config/GF7P01/m7/splits.txt
+  links: []
+- object: files/m8.rel
+  hash: e313947025e2429ef523b82ca8e8f1e34fb93437
+  symbols: config/GF7P01/m8/symbols.txt
+  splits: config/GF7P01/m8/splits.txt
+  links: []
+- object: files/m9.rel
+  hash: 4143c127da7adcbc3b80464e6460062bea793570
+  symbols: config/GF7P01/m9/symbols.txt
+  splits: config/GF7P01/m9/splits.txt
+  links: []
+- object: files/mb01a.rel
+  hash: d574973cb0975a331957203fe89f3a22cc9c7cb1
+  symbols: config/GF7P01/mb01a/symbols.txt
+  splits: config/GF7P01/mb01a/splits.txt
+  links: []
+- object: files/mb01b.rel
+  hash: d962e49b85da9de90e0350d382f140fc55436e24
+  symbols: config/GF7P01/mb01b/symbols.txt
+  splits: config/GF7P01/mb01b/splits.txt
+  links: []
+- object: files/mb02.rel
+  hash: cde262a151450eef359d7dadbce9425f21b02d27
+  symbols: config/GF7P01/mb02/symbols.txt
+  splits: config/GF7P01/mb02/splits.txt
+  links: [m8]
+- object: files/mb05.rel
+  hash: d29ec1ae264d33aef6bf73d201ebf4dc06df4976
+  symbols: config/GF7P01/mb05/symbols.txt
+  splits: config/GF7P01/mb05/splits.txt
+  links: []
+- object: files/mb10a.rel
+  hash: 479342bc1918e71a18b4a2b153df30027273c355
+  symbols: config/GF7P01/mb10a/symbols.txt
+  splits: config/GF7P01/mb10a/splits.txt
+  links: [m8]
+- object: files/mbg0.rel
+  hash: e8397738f88f45577ca1c67ae11a5187bcf45bfe
+  symbols: config/GF7P01/mbg0/symbols.txt
+  splits: config/GF7P01/mbg0/splits.txt
+  links: []
+  # Hand-written interpreter loop: the assembler emitted relocations for these
+  # cross-label conditional branches, which dtk's analysis doesn't recreate.
+  add_relocations:
+  - source: .text:0x2144
+    type: rel14
+    target: lbl_19_text_29E0
+  - source: .text:0x2C18
+    type: rel14
+    target: lbl_19_text_2B3C
+  - source: .text:0x2F94
+    type: rel14
+    target: lbl_19_text_2F9C
+  - source: .text:0x2FCC
+    type: rel14
+    target: lbl_19_text_3018
+- object: files/mbg1.rel
+  hash: a8e8e993db48ee049d65e0d66364c62e420f19bb
+  symbols: config/GF7P01/mbg1/symbols.txt
+  splits: config/GF7P01/mbg1/splits.txt
+  links: []
+  # Hand-written interpreter loop: the assembler emitted relocations for these
+  # cross-label conditional branches, which dtk's analysis doesn't recreate.
+  add_relocations:
+  - source: .text:0x2144
+    type: rel14
+    target: lbl_20_text_29E0
+  - source: .text:0x2C18
+    type: rel14
+    target: lbl_20_text_2B3C
+  - source: .text:0x2F94
+    type: rel14
+    target: lbl_20_text_2F9C
+  - source: .text:0x2FCC
+    type: rel14
+    target: lbl_20_text_3018
+- object: files/mbg2.rel
+  hash: 1ae1923abd792051111f64b35ba0bbd89e0746b0
+  symbols: config/GF7P01/mbg2/symbols.txt
+  splits: config/GF7P01/mbg2/splits.txt
+  links: []
+  # Hand-written interpreter loop: the assembler emitted relocations for these
+  # cross-label conditional branches, which dtk's analysis doesn't recreate.
+  add_relocations:
+  - source: .text:0x215C
+    type: rel14
+    target: lbl_21_text_29F8
+  - source: .text:0x2C30
+    type: rel14
+    target: lbl_21_text_2B54
+  - source: .text:0x2FAC
+    type: rel14
+    target: lbl_21_text_2FB4
+  - source: .text:0x2FE4
+    type: rel14
+    target: lbl_21_text_3030
+- object: files/md0.rel
+  hash: 08e82aff3167879db79900e3f581b5760f9c371e
+  symbols: config/GF7P01/md0/symbols.txt
+  splits: config/GF7P01/md0/splits.txt
+  links: []
+- object: files/md1.rel
+  hash: 4cfdb78055d0f30438e4857de2068f09be9d75f4
+  symbols: config/GF7P01/md1/symbols.txt
+  splits: config/GF7P01/md1/splits.txt
+  links: []
+- object: files/md2.rel
+  hash: 24bfb46dc602e4d2181d5c6aa79ac5f5972dd03d
+  symbols: config/GF7P01/md2/symbols.txt
+  splits: config/GF7P01/md2/splits.txt
+  links: []

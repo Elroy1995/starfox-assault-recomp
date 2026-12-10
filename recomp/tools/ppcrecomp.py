@@ -657,9 +657,9 @@ class FuncGen:
         sdk = SDK_RANGE[0] <= self.start < SDK_RANGE[1]
         out.append(f"    {'RT_ENTER_SDK' if sdk else 'RT_ENTER'}(c, {hx(fn_addr)});")
         if entry is None and fn_addr in ENTRY_HOOKS:
-            out.append(f"    rt_hook_{fn_addr:08X}(c);")
+            out.append(f"    rt_hook_{HOOK_LABEL.get(fn_addr, fn_addr):08X}(c);")
         if entry is None and fn_addr in SKIP_HOOKS:
-            out.append(f"    if (rt_skip_{fn_addr:08X}(c)) return; /* skip hook: the function does nothing this call */")
+            out.append(f"    if (rt_skip_{HOOK_LABEL.get(fn_addr, fn_addr):08X}(c)) return; /* skip hook: the function does nothing this call */")
         if entry is not None:
             self.labels.add(entry)
             out.append(f"    goto L_{entry:08X};")
@@ -689,7 +689,7 @@ class Context:
         for addr, size in tables:
             for o in range(0, size, 4):
                 t = img.word(addr + o)
-                if t is not None and t in range(0x80003100, 0x80200000):
+                if t is not None and any(x and base <= t < base + len(d) for base, d, x in img.segs):
                     self.jt_targets.add(t)
         # Calls (bl/bcl) that land inside another function need their own entry point.
         starts = sorted(funcs)
@@ -727,11 +727,15 @@ def load_hle_list():
     """Names in hle_overrides.txt: plain lines are HLE replacements; `entry NAME` lines are entry
     hooks (the recompiled function calls rt_hook_XXXXXXXX(c) before its body); `skip NAME` lines are
     skip hooks (int rt_skip_XXXXXXXX(c) before its body: nonzero returns at once, as if the function
-    had done nothing). Returns all three sets."""
+    had done nothing). A line starting "GF7P01:" (a disc ID) is for that version only. Returns all three sets."""
     names, hooks, skips = set(), set(), set()
     if os.path.exists(HLE_LIST):
         for line in open(HLE_LIST, encoding="utf-8"):
             line = line.split("#")[0].strip()
+            if re.match(r"^GF7\w\w\w:", line):  # "GF7P01: ..." applies to that version of the game only
+                if line[:6] != VERSION:
+                    continue
+                line = line[7:].strip()
             if line.startswith("entry "):
                 hooks.add(line[6:].strip())
             elif line.startswith("skip "):
@@ -741,6 +745,7 @@ def load_hle_list():
     return names, hooks, skips
 
 
+HOOK_LABEL = {}  # another version: function address -> the US address its hooks are named after
 ENTRY_HOOKS = set()  # addresses of functions with an entry hook
 SKIP_HOOKS = set()   # addresses of functions with a skip hook
 
@@ -869,17 +874,47 @@ def write_funcs(path, ctx, funcs, chunk_name, files):
 
 
 def main():
+    global VERSION, SDK_RANGE, STUB_RANGES
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--out", default=os.path.join(ROOT, "build", VERSION, "recomp"))
+    ap.add_argument("--version", default=VERSION, help="the disc's game ID: GF7E01 (USA) or GF7P01 (Europe)")
+    ap.add_argument("--out", default=None)
     args = ap.parse_args()
+    VERSION = args.version
+    args.out = args.out or os.path.join(ROOT, "build", VERSION, "recomp")
+    vm = None
+    if VERSION != "GF7E01":
+        # Another version: its functions take their US twins' names (match_versions.py), so
+        # hle_overrides.txt, the SDK names and the runtime's hooks (named after US addresses) all apply.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from version_map import VersionMap
+        vm = VersionMap(VERSION)
+        SDK_RANGE = (vm.addr(SDK_RANGE[0]), vm.addr(SDK_RANGE[1]))
+        STUB_RANGES = [(vm.addr(lo), vm.addr(hi), n) for lo, hi, n in STUB_RANGES]
+        print(f"{VERSION}: SDK {SDK_RANGE[0]:08X}-{SDK_RANGE[1]:08X}, " +
+              ", ".join(f"{n} {lo:08X}-{hi:08X}" for lo, hi, n in STUB_RANGES))
 
     segs, entry, _ = load_dol(os.path.join(ROOT, "orig", VERSION, "sys", "main.dol"))
     img = Image(segs)
     funcs, tables = load_symbols(os.path.join(ROOT, "config", VERSION, "symbols.txt"))
+    if vm:
+        eu_to_us = {b: a for a, b in vm.func.items()}
+        # (a function only this version has keeps its own name, marked so it can't clash with a US one)
+        funcs = [(a, s, vm.us_name.get(a, f"pal_{n}" if n.startswith("fn_") else n), sec) for a, s, n, sec in funcs]
+        HOOK_LABEL.update(eu_to_us)
     ctx = Context(img, funcs, tables, STUB_RANGES)
 
     # REL modules: one context each, all sharing the set of known function entry points
     mods = load_rels()
+    if vm:
+        for m in mods:
+            renamed = []
+            for a, s, n, sec in m.funcs:
+                us = vm.mfunc.get((m.name, a - m.vbase))
+                if us:
+                    HOOK_LABEL[a] = m.vbase + us[0]
+                    n = f"{m.name}:{us[1]}"
+                renamed.append((a, s, n, sec))
+            m.funcs = renamed
     overrides, hook_names, skip_names = load_hle_list()
     by_name = {n: a for a, _, n, _ in funcs}
     for m in mods:  # module functions too, named "module:name"
@@ -932,9 +967,9 @@ def main():
         fh.write(f"/* the main.dol this code was translated from: the runtime refuses a disc whose DOL differs */\n"
                  f"#define RT_DOL_SIZE {len(dol_bytes)}u\n#define RT_DOL_CRC32 0x{zlib.crc32(dol_bytes):08X}u\n\n")
         for a in sorted(ENTRY_HOOKS):
-            fh.write(f"void rt_hook_{a:08X}(Ctx *c); /* entry hook (hle_overrides.txt) */\n")
+            fh.write(f"void rt_hook_{HOOK_LABEL.get(a, a):08X}(Ctx *c); /* entry hook (hle_overrides.txt) */\n")
         for a in sorted(SKIP_HOOKS):
-            fh.write(f"int rt_skip_{a:08X}(Ctx *c); /* skip hook (hle_overrides.txt) */\n")
+            fh.write(f"int rt_skip_{HOOK_LABEL.get(a, a):08X}(Ctx *c); /* skip hook (hle_overrides.txt) */\n")
         for a, n in all_entries:
             fh.write(f"void f_{a:08X}(Ctx *c); /* {n} */\n")
         fh.write(f"\n#define GUEST_ENTRY 0x{entry:08X}u\n")

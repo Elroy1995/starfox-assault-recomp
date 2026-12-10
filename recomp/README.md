@@ -435,6 +435,56 @@ build/GF7E01/cmake/sfa --selftest        # run from the project root
 On Windows with Visual Studio's bundled clang, also pass
 `-DCMAKE_C_COMPILER=".../VC/Tools/Llvm/x64/bin/clang.exe" -DCMAKE_RC_COMPILER=".../llvm-rc.exe"`.
 
+### The European disc (GF7P01)
+
+The European disc is its own build of the game (a different `main.dol`, modules and data, the same source
+with every address moved), so it is recompiled on its own into a second program, `sfa-eu`, from the same
+runtime. Its text is in English, German, French, Spanish or Italian, chosen from the console's language
+(`OSGetLanguage`, replaced in `hle.c`: the start screen's Language box when a European disc is chosen, or
+`SFA_LANGUAGE=en/de/fr/es/it`). Unlike the USA disc, it keeps its menu, briefing and subtitle text as
+pictures in a file per language (`fpc/select%d.fpc`, `ressc%d%d.fpc`, the movie and stage files), so
+copying those files into the USA build can't translate it.
+
+```sh
+# once, with your European disc extracted to orig/GF7P01 (sys/ and files/):
+dtk dol split config/GF7P01/config.yml build/GF7P01   # dtk's function list: config/GF7P01/**/symbols.txt
+python recomp/tools/match_versions.py GF7P01          # pairs it with the US program: config/GF7P01/from_GF7E01.txt
+python recomp/tools/ppcrecomp.py --version GF7P01     # build/GF7P01/recomp
+cmake -S recomp -B build/GF7P01/cmake -G Ninja -DSFA_GAME=GF7P01   # (+ the compiler options above)
+cmake --build build/GF7P01/cmake                      # sfa-eu
+```
+
+- **`match_versions.py`** aligns the two programs' function lists on fingerprints (each function's
+  instructions with the address fields blanked): 5363 of the US program's 5375 functions and every
+  module's pair up (4968 are identical apart from addresses). Then it walks each pair side by side: where
+  both build an address (`lis` + `addi`/load, or r13/r2-relative) the two are the same variable, and where
+  both call a function, the same function. 8124 data addresses pair up that way.
+- **`ppcrecomp.py --version`** gives each European function its US twin's name, so `hle_overrides.txt`,
+  the SDK names and the runtime's hooks apply unchanged (a hook keeps its US address in its name:
+  `rt_hook_8003E968`). A function only this disc has is named `pal_fn_...`.
+- **`port_runtime.py`** (run by the build) copies `recomp/runtime` with each US address in it (`0x8...`
+  literals and `f_8...` names) replaced by the European one (`version_map.py`): a function's, a variable's,
+  an address inside a known object at the same offset, a return address inside a function that grew by
+  the matching call. Anything else stops the build with a list. The disc ID and region come from the build
+  (`RT_GAME_ID`, `RT_GAME_REGION`, `RT_GAME_PAL`): saves go to `user/GF7P01/`.
+- **PAL video:** a European console's boot ROM leaves the video interface on in PAL mode, which VIInit
+  reads back; started as NTSC, VIConfigure refused the game's switch to EURGB60 (its 60 Hz mode). The
+  runtime sets the display config register (0xCC002002) and the TV mode at 0x800000CC to PAL for this disc.
+  The game then asks the console's 60 Hz setting (`OSGetEuRgb60Mode`, from SRAM, which isn't emulated:
+  50 Hz). At 50 Hz it ran with PAL's frame rates (25/50) while frames are shown at 60, so 10-20% too fast;
+  the runtime answers 60 Hz (a `GF7P01:` line in `hle_overrides.txt`, for that version only), so it uses
+  EURGB60, the USA disc's timing (30/60, and the 60 fps option applies).
+- **Either program takes either disc:** `sfa` finds or is given a European disc, or the start screen's
+  Browse… picks one ("Ready to play (Europe)"), and it runs `sfa-eu` next to it on that disc with its own
+  options plus `--play` (and the other way round). Packages hold both programs (`package.py
+  --eu-build-dir`), and updates replace both.
+
+Tested on Windows: the European disc boots to the title (the Nintendo Europe health warning, the European
+letter set in name entry) and into Mission 1 in German (menus, the briefing, the radio subtitles) and in
+French and Italian; its game clock keeps pace with the frames shown (30/60 rates); `sfa` with the
+European disc runs `sfa-eu`; the USA build still plays Mission 2. (The blue square that flashes in the
+radio window's portrait slot as it opens is the game's own: the USA disc does it too.)
+
 ### Linux and Steam Deck
 
 Build with clang, which the release packages use. gcc works too, but its code for the generated sources is

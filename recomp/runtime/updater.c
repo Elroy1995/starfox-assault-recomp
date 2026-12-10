@@ -278,9 +278,9 @@ static int check_thread(void *arg) {
 static int replace_files(const char *src) {
     static const char *const files[] = {
 #ifdef _WIN32
-        "sfa.exe", "SDL2.dll",
+        "sfa.exe", "SDL2.dll", "sfa-eu.exe", /* (sfa-eu: the European disc's program) */
 #else
-        "sfa", "sfa.sh",
+        "sfa", "sfa.sh", "sfa-eu",
 #endif
         "PLAY.txt", "font-licenses.txt", NULL};
     for (int i = 0; files[i]; i++) {
@@ -292,7 +292,7 @@ static int replace_files(const char *src) {
             continue;
         }
 #ifdef _WIN32
-        if (i < 2) { /* the running program and its loaded DLL can't be overwritten, but they can be renamed */
+        if (i < 3) { /* the running program and its loaded DLL can't be overwritten, but they can be renamed */
             char old[1310];
             snprintf(old, sizeof old, "%s.old", to);
             DeleteFileA(old);
@@ -304,7 +304,7 @@ static int replace_files(const char *src) {
 #else
         unlink(to); /* the running program keeps its open copy */
         if (rename(from, to) != 0) return 0;
-        if (!strcmp(files[i], "sfa") || !strcmp(files[i], "sfa.sh")) chmod(to, 0755);
+        if (!strcmp(files[i], "sfa") || !strcmp(files[i], "sfa.sh") || !strcmp(files[i], "sfa-eu")) chmod(to, 0755);
 #endif
     }
     return 1;
@@ -364,6 +364,8 @@ void updater_init(int argc, char **argv) {
     snprintf(old, sizeof old, "%s\\sfa.exe.old", g_dir);
     DeleteFileA(old);
     snprintf(old, sizeof old, "%s\\SDL2.dll.old", g_dir);
+    DeleteFileA(old);
+    snprintf(old, sizeof old, "%s\\sfa-eu.exe.old", g_dir);
     DeleteFileA(old);
 #endif
 }

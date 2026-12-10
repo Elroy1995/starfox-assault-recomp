@@ -59,6 +59,10 @@ int launcher_msaa(void); /* the saved anti-aliasing: MSAA samples, 0 off */
 int launcher_widescreen(void); /* the saved aspect: 0 4:3, 1 16:9 */
 int launcher_coop(void); /* the saved story co-op choice: 1 two players */
 int launcher_draw_far(void); /* the saved draw distance: 1 far (3 times the game's) */
+int launcher_language(void); /* the saved language for the European disc (0 English, 1 German, ...) */
+int rt_disc_id(const char *path, char *id); /* a disc image's or folder's ID (7 bytes), or 0 */
+const char *rt_version_region(const char *id); /* USA, Europe, or NULL for another disc */
+const char *rt_version_exe(const char *id); /* "" this program, the other version's program, or NULL */
 int launcher_res_scale(void); /* the saved internal resolution: 1-4 times, 0 Auto */
 extern int g_force_60fps; /* hle.c: 60 fps option from the launcher (SFA_60FPS overrides) */
 

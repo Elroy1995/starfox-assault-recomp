@@ -452,7 +452,7 @@ void video_audio_push(const int16_t *pcm, int frames) {
     static uint32_t wav_frames;
     if (getenv("SFA_DUMP_AUDIO") && frames > 0) { /* debugging: everything played, as a WAV file */
         if (!wav) {
-            wav = fopen("build/GF7E01/audio.wav", "wb");
+            wav = fopen("build/" RT_GAME_ID "/audio.wav", "wb");
             static const uint8_t hdr[44] = {'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,2,0,
                 0x00,0x7D,0,0, 0x00,0xF4,0x01,0, 4,0,16,0,'d','a','t','a',0,0,0,0};
             if (wav) fwrite(hdr, 1, 44, wav);
@@ -1196,7 +1196,7 @@ static void apply_state(const GxState *s) {
 /* --dump-frames: where pictures go (SFA_FRAMES_DIR, testing: two copies at once) */
 static const char *frames_dir(void) {
     const char *d = getenv("SFA_FRAMES_DIR");
-    return d && *d ? d : "build/GF7E01/frames";
+    return d && *d ? d : "build/" RT_GAME_ID "/frames";
 }
 static void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
     FILE *f = fopen(path, "wb");
@@ -1752,9 +1752,9 @@ static int render_thread(void *arg) {
             system(cmd);
         } else {
 #ifdef _WIN32
-            system("if not exist build\\GF7E01\\frames mkdir build\\GF7E01\\frames");
+            system("if not exist build\\" RT_GAME_ID "\\frames mkdir build\\" RT_GAME_ID "\\frames");
 #else
-            system("mkdir -p build/GF7E01/frames");
+            system("mkdir -p build/" RT_GAME_ID "/frames");
 #endif
         }
     }

@@ -1,10 +1,11 @@
 """Make a release folder (and archive) of the recompiled game, without any game data.
 
-The folder holds the executable (plus SDL2.dll on Windows; the replacement system fonts are compiled
+The folder holds the executable, sfa (USA disc), and sfa-eu for the European disc when it's built
+(SFA_GAME=GF7P01; --eu-build-dir) (plus SDL2.dll on Windows; the replacement system fonts are compiled
 in), a launcher on Linux, PLAY.txt with the setup steps and font-licenses.txt. Players add their own
 disc image (.iso/.gcm) next to the executable; saves go to user/ there.
 
-usage: python recomp/tools/package.py [--build-dir DIR] [--out dist] [--no-archive]
+usage: python recomp/tools/package.py [--build-dir DIR] [--eu-build-dir DIR] [--out dist] [--no-archive]
 """
 import argparse
 import os
@@ -38,13 +39,15 @@ This folder holds only the recompiled program. You need your own copy of the gam
 
 Setup
 -----
-1. Put a disc image of your Star Fox: Assault (USA, GF7E01) in this folder, as an .iso or .gcm file
-   (any file name). If Dolphin has it as .rvz or another compressed format, right-click the game in
+1. Put a disc image of your Star Fox: Assault in this folder, as an .iso or .gcm file (any file
+   name): the USA disc (GF7E01) or the European one (GF7P01; sfa-eu runs it, and the start screen
+   hands it over by itself). If Dolphin has it as .rvz or another compressed format, right-click the game in
    Dolphin, choose Convert File..., and pick ISO. (An extracted disc also works: Dolphin's
    Properties > Filesystem > Extract Entire Disc, placed here as orig/GF7E01/sys and orig/GF7E01/files.)
 2. Run {run}. A start screen comes up (mouse, keyboard or controller):
      Game disc    finds an .iso next to the program by itself; Browse... opens your system's
                   file dialog (with a controller, or in the Deck's Game Mode, a built-in browser)
+     Language     (European disc) English, Deutsch, Francais, Espanol or Italiano
      Display      window or fullscreen
      Frame rate   Original (on-foot missions and cutscenes run at 30 fps, as on the GameCube) or
                   60 fps everywhere (experimental; where your PC can't hold 60, the
@@ -132,6 +135,8 @@ def main():
     is_win = os.name == "nt"
     default_build = os.path.join(ROOT, "build", "GF7E01", "cmake" if is_win else "../linux")
     ap.add_argument("--build-dir", default=os.path.normpath(default_build))
+    ap.add_argument("--eu-build-dir", default=os.path.normpath(os.path.join(ROOT, "build", "GF7P01/cmake" if is_win else "linux-GF7P01")),
+                    help="the European version's build (sfa-eu), packaged too when it's there")
     ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
     ap.add_argument("--no-archive", action="store_true")
     args = ap.parse_args()
@@ -149,6 +154,14 @@ def main():
     shutil.copy2(os.path.join(ROOT, "recomp", "fonts", "font-licenses.txt"), dest)  # the built-in fonts' license
 
     shutil.copy2(exe, dest)
+    eu_exe = os.path.join(args.eu_build_dir, "sfa-eu.exe" if is_win else "sfa-eu")
+    if os.path.exists(eu_exe):
+        shutil.copy2(eu_exe, dest)
+        if not is_win and shutil.which("strip"):
+            subprocess.run(["strip", os.path.join(dest, os.path.basename(eu_exe))], check=True)
+        print(f"European version: {eu_exe}")
+    else:
+        print(f"note: no {eu_exe}: the package runs only the USA disc")
     if is_win:
         dll = os.path.join(args.build_dir, "SDL2.dll")
         if not os.path.exists(dll):

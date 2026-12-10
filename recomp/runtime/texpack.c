@@ -16,8 +16,8 @@
 #define mkdir_one(p) mkdir((p), 0755)
 #endif
 
-#define PACK_DIR "user/GF7E01/textures"
-#define DUMP_DIR "user/GF7E01/dump/textures"
+#define PACK_DIR "user/" RT_GAME_ID "/textures"
+#define DUMP_DIR "user/" RT_GAME_ID "/dump/textures"
 
 /* ---- XXH64 (the hash Dolphin names textures by) ----------------------------------------------- */
 #define P1 11400714785074694791ULL
@@ -509,7 +509,7 @@ void texpack_init(void) {
         printf("[texpack] %u replacement textures in %s%s\n", g_nentries - dups, PACK_DIR, dups ? " (some names twice: the first is used)" : "");
     }
     if (g_dump) {
-        mkdir_one("user"); mkdir_one("user/GF7E01"); mkdir_one("user/GF7E01/dump"); mkdir_one(DUMP_DIR);
+        mkdir_one("user"); mkdir_one("user/" RT_GAME_ID); mkdir_one("user/" RT_GAME_ID "/dump"); mkdir_one(DUMP_DIR);
         printf("[texpack] saving the game's textures to %s\n", DUMP_DIR);
     }
     fflush(stdout);

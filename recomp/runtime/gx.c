@@ -418,7 +418,7 @@ static uint32_t texture_for_map(int n) {
         printf("[gx-tex] frame %u id %u addr %08X fmt %u %ux%u tlut %03X/%u nonzero %u/%u\n", g_frame_number, e->id, addr,
                fmt, w, h, tlut & 0x3FF, tlut_fmt, nz, size < 4096 ? size : 4096);
         char path[256];
-        snprintf(path, sizeof path, "build/GF7E01/textures/tex_%04u_%08X_f%u_%ux%u.bmp", e->id, addr, fmt, w, h);
+        snprintf(path, sizeof path, "build/" RT_GAME_ID "/textures/tex_%04u_%08X_f%u_%ux%u.bmp", e->id, addr, fmt, w, h);
         FILE *fp = fopen(path, "wb");
         if (fp) { /* 32-bit BMP, top-down (of what is uploaded: a texture pack's may be bigger) */
             uint32_t w = u->width, h = u->height, sz = w * h * 4, v;
@@ -1589,7 +1589,7 @@ static void efb_copy_to_texture(uint32_t v, int x, int y, int w, int h) {
     if (ppc_is_ram(dst) && ow && oh) encode_copy(px, ow, oh, fmt, (int)intensity, dst);
     if (g_dbg && g_frame_number % 120 == 0) { /* save what was copied, for inspection */
         char path[256];
-        snprintf(path, sizeof path, "build/GF7E01/textures/copy_%05u_%08X_f%u_%ux%u.bmp", g_frame_number, dst, fmt, ow, oh);
+        snprintf(path, sizeof path, "build/" RT_GAME_ID "/textures/copy_%05u_%08X_f%u_%ux%u.bmp", g_frame_number, dst, fmt, ow, oh);
         FILE *fp = fopen(path, "wb");
         if (fp) {
             uint32_t sz = ow * oh * 4, t;

@@ -166,13 +166,13 @@ static int list_card_files(char names[][260], int max) {
     int n = 0;
 #ifdef _WIN32
     WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA("user\\GF7E01\\card_a\\*.gci", &fd);
+    HANDLE h = FindFirstFileA("user\\" RT_GAME_ID "\\card_a\\*.gci", &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do { if (n < max) snprintf(names[n++], 260, "%s", fd.cFileName); } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
 #else
-    FILE *p = popen("ls user/GF7E01/card_a 2>/dev/null", "r");
+    FILE *p = popen("ls user/" RT_GAME_ID "/card_a 2>/dev/null", "r");
     char line[300];
     while (p && fgets(line, sizeof line, p) && n < max) {
         line[strcspn(line, "\r\n")] = 0;
@@ -257,7 +257,7 @@ static int send_setup(sock_t s, int fps60, int players, int slot) {
     if (send_msg(s, MSG_SETTINGS, set, sizeof set) < 0) return -1;
     for (int i = 0; i < nf; i++) {
         char path[600];
-        snprintf(path, sizeof path, "user/GF7E01/card_a/%s", names[i]);
+        snprintf(path, sizeof path, "user/" RT_GAME_ID "/card_a/%s", names[i]);
         FILE *f = fopen(path, "rb");
         if (!f) continue;
         fseek(f, 0, SEEK_END);

@@ -480,6 +480,26 @@ static int is_compressed_image(const char *name) {
            has_suffix(name, ".ciso") || has_suffix(name, ".wbfs") || has_suffix(name, ".nkit.iso");
 }
 
+static int g_disc_pal; /* the disc chosen is the European one (its language can be chosen) */
+
+/* A disc of the other version of the game (USA or Europe): fine if its program is next to this one. */
+static int other_version(const uint8_t *boot, char *msg, size_t n) {
+    char id[7] = {0};
+    memcpy(id, boot, 6);
+    const char *region = rt_version_region(id);
+    if (!region) {
+        snprintf(msg, n, "Not Star Fox: Assault (USA or Europe)");
+        return 0;
+    }
+    if (!rt_version_exe(id)) {
+        snprintf(msg, n, "The %s version: its program (%s) isn't next to this one", region, id[3] == 'P' ? "sfa-eu" : "sfa");
+        return 0;
+    }
+    snprintf(msg, n, "Ready to play (%s)", region);
+    g_disc_pal = id[3] == 'P';
+    return 1;
+}
+
 /* Check a disc image or extracted-disc folder; on failure, say why in msg. */
 static int check_disc(const char *path, char *msg, size_t n) {
     uint8_t boot[0x440], hdr[0x100];
@@ -492,7 +512,8 @@ static int check_disc(const char *path, char *msg, size_t n) {
         if (!f) { snprintf(msg, n, "That folder isn't an extracted disc (no sys/boot.bin)"); return 0; }
         int ok = fread(boot, 1, 6, f) == 6;
         fclose(f);
-        if (!ok || memcmp(boot, "GF7E01", 6)) { snprintf(msg, n, "Not Star Fox: Assault (USA, GF7E01)"); return 0; }
+        if (ok && memcmp(boot, RT_GAME_ID, 6)) return other_version(boot, msg, n);
+        if (!ok) { snprintf(msg, n, "Not Star Fox: Assault (" RT_GAME_REGION ", " RT_GAME_ID ")"); return 0; }
         snprintf(p, sizeof p, "%s/sys/main.dol", path);
         f = fopen(p, "rb");
         if (!f) { snprintf(msg, n, "No sys/main.dol in that folder"); return 0; }
@@ -510,11 +531,15 @@ static int check_disc(const char *path, char *msg, size_t n) {
         FILE *f = fopen(path, "rb");
         if (!f) { snprintf(msg, n, "Can't open that file"); return 0; }
         if (!read_at(f, 0, boot, sizeof boot)) { fclose(f); snprintf(msg, n, "Not a GameCube disc image"); return 0; }
-        if (memcmp(boot, "GF7E01", 6)) {
+        if (memcmp(boot, RT_GAME_ID, 6) && rt_version_region((char[7]){boot[0], boot[1], boot[2], boot[3], boot[4], boot[5], 0})) {
+            fclose(f);
+            return other_version(boot, msg, n);
+        }
+        if (memcmp(boot, RT_GAME_ID, 6)) {
             fclose(f);
             int printable = 1;
             for (int i = 0; i < 6; i++) printable &= boot[i] >= 32 && boot[i] < 127;
-            if (printable) snprintf(msg, n, "That's %.6s, not Star Fox: Assault (USA, GF7E01)", (const char *)boot);
+            if (printable) snprintf(msg, n, "That's %.6s, not Star Fox: Assault (" RT_GAME_REGION ", " RT_GAME_ID ")", (const char *)boot);
             else snprintf(msg, n, "Not a GameCube disc image");
             return 0;
         }
@@ -533,10 +558,11 @@ static int check_disc(const char *path, char *msg, size_t n) {
     uint32_t crc = crc32_of(dol, size);
     free(dol);
     if (size != RT_DOL_SIZE || crc != RT_DOL_CRC32) {
-        snprintf(msg, n, "A different version of the game: this build needs the USA disc");
+        snprintf(msg, n, "A different version of the game: this build needs the " RT_GAME_REGION " disc");
         return 0;
     }
     snprintf(msg, n, "Ready to play");
+    g_disc_pal = RT_GAME_PAL;
     return 1;
 }
 
@@ -557,6 +583,8 @@ static const int k_res_value[5] = {1, 2, 3, 4, 0};
 static int res_index(int v) { for (int i = 0; i < 5; i++) if (k_res_value[i] == v) return i; return 4; }
 static int g_coop;  /* story co-op: 1 a second player (controller 2) joins the story missions on foot */
 static int g_far;   /* draw distance: 1 far (objects drawn 3 times as far away) */
+static int g_lang;  /* the European disc's language: 0 English, 1 German, 2 French, 3 Spanish, 4 Italian */
+static const char *const k_lang_name[5] = {"English", "Deutsch", "Fran\xC3\xA7" "ais", "Espa\xC3\xB1" "ol", "Italiano"};
 static int g_check_updates = 1; /* look for a newer release on GitHub when the start screen opens */
 static char g_net_addr[256];    /* Online: the last address joined */
 static int g_net_players = 2;   /* Online: players when hosting */
@@ -576,6 +604,7 @@ static void load_settings(void) {
         else if (!strncmp(line, "res=", 4)) { g_res = atoi(line + 4); if (g_res < 0 || g_res > 4) g_res = 0; }
         else if (!strncmp(line, "coop=", 5)) g_coop = atoi(line + 5) != 0;
         else if (!strncmp(line, "draw_far=", 9)) g_far = atoi(line + 9) != 0;
+        else if (!strncmp(line, "language=", 9)) { g_lang = atoi(line + 9); if (g_lang < 0 || g_lang > 4) g_lang = 0; }
         else if (!strncmp(line, "check_updates=", 14)) g_check_updates = atoi(line + 14) != 0;
         else if (!strncmp(line, "net_addr=", 9)) snprintf(g_net_addr, sizeof g_net_addr, "%s", line + 9);
         else if (!strncmp(line, "net_players=", 12)) { g_net_players = atoi(line + 12); if (g_net_players < 2 || g_net_players > 4) g_net_players = 2; }
@@ -587,8 +616,8 @@ static void save_settings(void) {
     MKDIR("user");
     FILE *f = fopen("user/launcher.cfg", "w");
     if (!f) return;
-    fprintf(f, "disc=%s\nfullscreen=%d\nfps60=%d\nwidescreen=%d\nres=%d\nmsaa=%d\ntex_upscale=%d\ncoop=%d\ndraw_far=%d\ncheck_updates=%d\nnet_addr=%s\nnet_players=%d\n",
-            g_disc, g_fullscreen, g_fps60, g_wide, g_res, g_aa, g_up, g_coop, g_far, g_check_updates, g_net_addr, g_net_players);
+    fprintf(f, "disc=%s\nfullscreen=%d\nfps60=%d\nwidescreen=%d\nres=%d\nmsaa=%d\ntex_upscale=%d\ncoop=%d\ndraw_far=%d\nlanguage=%d\ncheck_updates=%d\nnet_addr=%s\nnet_players=%d\n",
+            g_disc, g_fullscreen, g_fps60, g_wide, g_res, g_aa, g_up, g_coop, g_far, g_lang, g_check_updates, g_net_addr, g_net_players);
     fclose(f);
 }
 
@@ -617,6 +646,12 @@ int launcher_widescreen(void) {
 }
 
 /* The saved story co-op choice: 1 two players. */
+/* The saved language for the European disc (OSGetLanguage's numbering). */
+int launcher_language(void) {
+    load_settings();
+    return g_lang;
+}
+
 /* The saved draw distance: 1 far. */
 int launcher_draw_far(void) {
     load_settings();
@@ -927,7 +962,7 @@ static int in_game_mode(void) {
 enum { SCREEN_MAIN, SCREEN_BROWSE, SCREEN_NET, SCREEN_MODS };
 /* The Online button (LAN netplay) is hidden for now; the page and netplay.c stay. */
 #define SHOW_ONLINE 0
-enum { ITEM_DISC, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_PLAY, ITEM_MODS, ITEM_ONLINE, ITEM_QUIT, ITEM_COUNT };
+enum { ITEM_DISC, ITEM_LANG, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_PLAY, ITEM_MODS, ITEM_ONLINE, ITEM_QUIT, ITEM_COUNT };
 /* the Mods page (mods.c): the folders in user/mods, each on or off, in order */
 void mods_scan(void), mods_save(void), mods_set(int i, int on), mods_folder(char *out, size_t n), mods_open_folder(void);
 int mods_count(void), mods_on(int i), mods_files(int i), mods_move(int i, int dir);
@@ -1023,11 +1058,12 @@ static void draw_update_banner(SDL_Renderer *r, Uint32 now) {
 }
 
 /* Main-screen layout (logical 960x600). */
-typedef struct { SDL_FRect disc_card, browse, display_card, seg, fps_card, fps_seg, wide_card, wide_seg, res_card, res_seg, aa_card, aa_seg, up_card, up_seg, dist_card, dist_seg, coop_card, coop_seg, play, mods, online, quit; } Layout;
+typedef struct { SDL_FRect disc_card, browse, lang, display_card, seg, fps_card, fps_seg, wide_card, wide_seg, res_card, res_seg, aa_card, aa_seg, up_card, up_seg, dist_card, dist_seg, coop_card, coop_seg, play, mods, online, quit; } Layout;
 static Layout main_layout(void) {
     Layout L;
     L.disc_card = (SDL_FRect){64, 190, 560, 76};
     L.browse = (SDL_FRect){64 + 560 - 22 - 124, 190 + 18, 124, 40};
+    L.lang = (SDL_FRect){L.browse.x - 12 - 118, 190 + 18, 118, 40}; /* (a European disc only) */
     SDL_FRect *cards[8] = {&L.display_card, &L.fps_card, &L.wide_card, &L.res_card, &L.aa_card, &L.up_card, &L.dist_card, &L.coop_card};
     SDL_FRect *segs[8] = {&L.seg, &L.fps_seg, &L.wide_seg, &L.res_seg, &L.aa_seg, &L.up_seg, &L.dist_seg, &L.coop_seg};
     for (int i = 0; i < 8; i++) { /* the settings rows */
@@ -1042,7 +1078,7 @@ static Layout main_layout(void) {
     return L;
 }
 static SDL_FRect item_rect(const Layout *L, int item) {
-    return item == ITEM_DISC ? L->browse : item == ITEM_DISPLAY ? L->seg : item == ITEM_FPS ? L->fps_seg
+    return item == ITEM_DISC ? L->browse : item == ITEM_LANG ? L->lang : item == ITEM_DISPLAY ? L->seg : item == ITEM_FPS ? L->fps_seg
          : item == ITEM_WIDE ? L->wide_seg : item == ITEM_RES ? L->res_seg : item == ITEM_AA ? L->aa_seg : item == ITEM_UP ? L->up_seg : item == ITEM_DIST ? L->dist_seg : item == ITEM_COOP ? L->coop_seg : item == ITEM_PLAY ? L->play : item == ITEM_MODS ? L->mods : item == ITEM_ONLINE ? L->online : L->quit;
 }
 
@@ -1301,7 +1337,8 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 focus_visible = 0;
                 int hit = -1;
                 if (screen == SCREEN_MAIN) {
-                    if (inside(L.disc_card, mx, my)) hit = ITEM_DISC;
+                    if (g_disc_pal && inside(L.lang, mx, my)) hit = ITEM_LANG;
+                    else if (inside(L.disc_card, mx, my)) hit = ITEM_DISC;
                     else if (inside(L.display_card, mx, my)) hit = ITEM_DISPLAY;
                     else if (inside(L.fps_card, mx, my)) hit = ITEM_FPS;
                     else if (inside(L.wide_card, mx, my)) hit = ITEM_WIDE;
@@ -1454,10 +1491,12 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 save_settings();
             }
             if (move) { /* rows: disc, display, frame rate, resolution, then play | quit */
-                static const int rows[10] = {ITEM_DISC, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_PLAY};
-                int row = 9;
-                for (int i = 0; i < 9; i++) if (rows[i] == sel) row = i;
-                sel = rows[(row + (move > 0 ? 1 : 9)) % 10];
+                static const int rows[11] = {ITEM_DISC, ITEM_LANG, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_PLAY};
+                int row = 10;
+                for (int i = 0; i < 10; i++) if (rows[i] == sel) row = i;
+                row = (row + (move > 0 ? 1 : 10)) % 11;
+                if (rows[row] == ITEM_LANG && !g_disc_pal) row = (row + (move > 0 ? 1 : 10)) % 11; /* (European disc only) */
+                sel = rows[row];
             }
             if (side) {
                 if (sel == ITEM_DISPLAY && (side > 0) != g_fullscreen) {
@@ -1469,6 +1508,9 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     save_settings();
                 } else if (sel == ITEM_WIDE && (side > 0) != g_wide) {
                     g_wide = side > 0;
+                    save_settings();
+                } else if (sel == ITEM_LANG && g_disc_pal) {
+                    g_lang = (g_lang + (side > 0 ? 1 : 4)) % 5;
                     save_settings();
                 } else if (sel == ITEM_DIST && (side > 0) != g_far) {
                     g_far = side > 0;
@@ -1515,6 +1557,10 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     break;
                 case ITEM_WIDE:
                     g_wide = !g_wide;
+                    save_settings();
+                    break;
+                case ITEM_LANG:
+                    g_lang = (g_lang + 1) % 5;
                     save_settings();
                     break;
                 case ITEM_DIST:
@@ -1670,7 +1716,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             /* speed streaks under the title: amber, then cyan, fading out to the right */
             hgradient(r, (SDL_FRect){64, 150, title_w + 40, 3}, alpha(C_RING, 0.95f * fade), alpha(C_RING, 0));
             hgradient(r, (SDL_FRect){92, 156, title_w * 0.7f, 2}, alpha(C_ACCENT_HI, 0.8f * fade), alpha(C_ACCENT_HI, 0));
-            text(r, "Native for PC and Steam Deck  " BULLET "  GameCube, USA", 64, 164, 16, alpha(C_MUTED, fade));
+            text(r, "Native for PC and Steam Deck  " BULLET "  GameCube, " RT_GAME_REGION, 64, 164, 16, alpha(C_MUTED, fade));
             snprintf(tmp, sizeof tmp, "v%s", updater_version());
             text(r, tmp, VW - 64 - text_w(tmp, 14, 0), 70, 14, alpha(C_FAINT, fade));
             draw_update_banner(r, now);
@@ -1695,7 +1741,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             /* game disc card */
             panel(r, L.disc_card, 16, mix(C_CARD, C_CARD_HI, hov[ITEM_DISC]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_DISC]));
             icon_disc(r, L.disc_card.x + 50, L.disc_card.y + 38, 24, disc_ok ? C_ACCENT : C_FAINT, C_CARD);
-            float tx = L.disc_card.x + 96, tw = L.browse.x - tx - 16;
+            float tx = L.disc_card.x + 96, tw = (g_disc_pal ? L.lang.x : L.browse.x) - tx - 16;
             text(r, "Game disc", tx, L.disc_card.y + 9, 14, C_MUTED);
             if (g_disc[0]) ellipsize(tmp, sizeof tmp, base_name(g_disc), 20, tw, 0);
             else snprintf(tmp, sizeof tmp, "No disc selected");
@@ -1705,6 +1751,13 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             ellipsize(tmp, sizeof tmp, msg, 14, tw - 14, 0);
             text(r, tmp, tx + 14, L.disc_card.y + 53, 14, sc);
             FOCUS(ITEM_DISC, 12);
+            if (g_disc_pal) { /* the European disc's language: click or left/right to change */
+                FOCUS(ITEM_LANG, 12);
+                panel(r, L.lang, 10, mix(C_TRACK, (SDL_Color){16, 52, 80, 255}, hov[ITEM_LANG]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_LANG]));
+                text(r, "Language", L.lang.x + 12, L.lang.y + 3, 11, C_MUTED);
+                text(r, k_lang_name[g_lang], L.lang.x + 12, L.lang.y + 17, 16, C_TEXT);
+                text(r, "\xE2\x80\xBA", L.lang.x + L.lang.w - 18, L.lang.y + 12, 18, C_MUTED);
+            }
             panel(r, L.browse, 10, mix(C_TRACK, (SDL_Color){16, 52, 80, 255}, hov[ITEM_DISC]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_DISC]));
             text_vc(r, "Browse" ELLIPSIS, L.browse.x + (L.browse.w - text_w("Browse" ELLIPSIS, 16, 0)) / 2, L.browse.y,
                     L.browse.h, 16, C_TEXT, 0);
@@ -1968,7 +2021,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             SDL_GetRendererOutputSize(r, &w, &h);
             SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
             char path[64];
-            snprintf(path, sizeof path, "build/GF7E01/launcher_%02d.bmp", shot_n++);
+            snprintf(path, sizeof path, "build/" RT_GAME_ID "/launcher_%02d.bmp", shot_n++);
             if (s && SDL_RenderReadPixels(r, NULL, SDL_PIXELFORMAT_ARGB8888, s->pixels, s->pitch) == 0) SDL_SaveBMP(s, path);
             if (s) SDL_FreeSurface(s);
         }

@@ -17,6 +17,13 @@ __OSInitMemoryProtection
 # exactly 0 goes wrong: see rt_fp_apply_mode in hle.c.
 PPCSetFpNonIEEEMode
 
+# The console's language (SRAM isn't emulated): the European disc's text language (hle.c).
+OSGetLanguage
+
+# European disc only: OSGetEuRgb60Mode, the console's "60 Hz" setting (SRAM). Unset, the game runs
+# at 50 Hz (PAL) while frames are shown at 60, so 10-20% too fast; set, it uses EURGB60 (hle.c).
+GF7P01: skip pal_fn_801375DC
+
 
 # Thread switching: each guest thread runs on its own host thread (see threads.c).
 OSSaveContext

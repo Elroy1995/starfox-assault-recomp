@@ -202,6 +202,38 @@ HLE(fn_800FA400) {
     c->f[1].ps0 = len; /* fmr f1, f29 */
 }
 
+/* u8 OSGetLanguage(void): the console's language, from its settings memory (SRAM), which isn't emulated
+ * (it would read 0, English). The European disc shows its text in this language: 0 English, 1 German,
+ * 2 French, 3 Spanish, 4 Italian (5 Dutch: the game has no Dutch and falls back on English). The start
+ * screen's Language row sets it (g_language); SFA_LANGUAGE=<0-5 or en/de/fr/es/it/nl> wins. The USA disc
+ * asks only for its disc-error screens. */
+int g_language;
+HLE(OSGetLanguage) {
+    static int lang = -1;
+    if (lang < 0) {
+        static const char *const codes[6] = {"en", "de", "fr", "es", "it", "nl"};
+        const char *e = getenv("SFA_LANGUAGE");
+        lang = g_language >= 0 && g_language < 6 ? g_language : 0;
+        if (e) {
+            for (int i = 0; i < 6; i++) if (!strcmp(e, codes[i])) lang = i;
+            if (*e >= '0' && *e <= '5' && !e[1]) lang = *e - '0';
+        }
+        printf("[os] language %d (%s)\n", lang, codes[lang]);
+    }
+    c->r[3] = (uint32_t)lang;
+}
+
+#if RT_GAME_PAL
+/* BOOL OSGetEuRgb60Mode(void) (European disc; unnamed in dtk's symbols): the console's 60 Hz setting, from
+ * SRAM, which isn't emulated (0: 50 Hz). The game then runs at PAL's 50 Hz (frame rates 25/50) while the
+ * frames are shown at 60 Hz, and plays 10-20% too fast. Report 60 Hz: the game uses EURGB60, the same
+ * timing as the USA disc (and the 60 fps option applies). */
+int rt_skip_801375DC(Ctx *c) {
+    c->r[3] = 1;
+    return 1;
+}
+#endif
+
 HLE(PPCSetFpNonIEEEMode) {
     c->fpscr |= 0x4u; /* NI */
     g_fp_ni = 1;
@@ -340,8 +372,8 @@ static long load_into(const char *path, uint8_t *dst, uint32_t max) {
 static void ipl_init(void) {
     if (g_ipl) return;
     g_ipl = calloc(1, IPL_SIZE);
-    if (load_into("user/GF7E01/ipl.bin", g_ipl, IPL_SIZE) > 0) {
-        printf("[rom] using the boot ROM dump user/GF7E01/ipl.bin\n");
+    if (load_into("user/" RT_GAME_ID "/ipl.bin", g_ipl, IPL_SIZE) > 0) {
+        printf("[rom] using the boot ROM dump user/" RT_GAME_ID "/ipl.bin\n");
         return;
     }
     long a = load_into("user/fonts/font_western.bin", g_ipl + 0x1FCF00, IPL_SIZE - 0x1FCF00);
@@ -601,7 +633,7 @@ void rt_hook_8000ECC8(Ctx *c) {
     if (snap_every < 0) { const char *s = getenv("SFA_RAM_SNAPSHOTS"); snap_every = s ? atof(s) : 0; }
     if (snap_every > 0 && st == 16 && rd8(0x802A2B60u + 0x13C) >= stop_stage && rt_timebase() >= next_snap) {
         char path[64];
-        snprintf(path, sizeof path, "build/GF7E01/ram_%02d.bin", snap_n++);
+        snprintf(path, sizeof path, "build/" RT_GAME_ID "/ram_%02d.bin", snap_n++);
         FILE *f = fopen(path, "wb");
         if (f) { fwrite(g_mem, 1, PPC_MEM_SIZE, f); fclose(f); }
         printf("[stage] RAM snapshot %s (stage %u)\n", path, rd8(0x802A2B60u + 0x13C));
@@ -692,12 +724,12 @@ void rt_hook_8003AEB0(Ctx *c) {
             char path[96];
             if (!n) {
 #ifdef _WIN32
-                system("if not exist build\\GF7E01\\ramdump mkdir build\\GF7E01\\ramdump");
+                system("if not exist build\\" RT_GAME_ID "\\ramdump mkdir build\\" RT_GAME_ID "\\ramdump");
 #else
-                system("mkdir -p build/GF7E01/ramdump");
+                system("mkdir -p build/" RT_GAME_ID "/ramdump");
 #endif
             }
-            snprintf(path, sizeof path, "build/GF7E01/ramdump/ram_%02d.bin", n++);
+            snprintf(path, sizeof path, "build/" RT_GAME_ID "/ramdump/ram_%02d.bin", n++);
             FILE *f = fopen(path, "wb");
             if (f) { fwrite(g_mem, 1, PPC_MEM_SIZE, f); fclose(f); }
             extern volatile uint32_t g_video_frame_number;

@@ -929,7 +929,7 @@ static void load_dol(const uint8_t *boot) {
     uint8_t *dol = rt_disc_alloc(dol_off, (uint32_t)size);
     if ((uint32_t)size != RT_DOL_SIZE || crc32_of(dol, (size_t)size) != RT_DOL_CRC32)
         rt_fatal("this disc's main.dol (%ld bytes, CRC32 %08X) isn't the one this program was built from "
-                 "(%u bytes, CRC32 %08X): it needs the same Star Fox: Assault USA (GF7E01) disc",
+                 "(%u bytes, CRC32 %08X): it needs the same Star Fox: Assault " RT_GAME_REGION " (" RT_GAME_ID ") disc",
                  size, crc32_of(dol, (size_t)size), RT_DOL_SIZE, RT_DOL_CRC32);
     for (int i = 0; i < 18; i++) {
         uint32_t off = be32(dol + i * 4), addr = be32(dol + 0x48 + i * 4), len = be32(dol + 0x90 + i * 4);
@@ -945,8 +945,8 @@ static void load_dol(const uint8_t *boot) {
 void rt_boot_setup(const char *root) {
     rt_dvd_init(root);
     uint8_t *boot = rt_disc_alloc(0, 0x440);
-    if (memcmp(boot, "GF7E01", 6) != 0)
-        rt_fatal("%s is not Star Fox: Assault USA (disc ID %.6s, need GF7E01)", root, (const char *)boot);
+    if (memcmp(boot, RT_GAME_ID, 6) != 0)
+        rt_fatal("%s is not Star Fox: Assault " RT_GAME_REGION " (disc ID %.6s, need " RT_GAME_ID ")", root, (const char *)boot);
     load_dol(boot);
     memcpy(ppc_ram(0x80000000u), boot, 0x20); /* disc ID: game code, maker, disc number, version */
 
@@ -965,7 +965,11 @@ void rt_boot_setup(const char *root) {
     wr32(0x80000034u, fst_addr);      /* arena hi: below the FST */
     wr32(0x80000038u, fst_addr);      /* FST location */
     wr32(0x8000003Cu, (uint32_t)size);/* FST max size */
-    wr32(0x800000CCu, 0);             /* TV mode: NTSC */
+    wr32(0x800000CCu, RT_GAME_PAL);   /* TV mode: NTSC (0), or PAL (1) for a European disc */
+    /* A European console's boot ROM leaves the video interface on in PAL mode (display config 0xCC002002:
+     * format 1, enabled): VIInit takes the TV format from there, and VIConfigure allows only a switch
+     * between PAL and EURGB60 (the game's 60 Hz choice) from it. */
+    if (RT_GAME_PAL) mmio_set(0x2002, 0x0101u, 2);
     wr32(0x800000F0u, PPC_GAME_MEM_SIZE);  /* simulated memory size */
     wr32(0x800000F8u, 162000000u);    /* bus clock */
     wr32(0x800000FCu, 486000000u);    /* CPU clock */
@@ -1061,13 +1065,102 @@ static int has_suffix(const char *name, const char *ext) {
     return 1;
 }
 
-static int disc_image_id_ok(const char *path) {
-    char id[6] = {0};
-    FILE *f = fopen(path, "rb");
+/* Versions of the game: each is its own program, built from the same source for that disc (sfa for the
+ * USA disc, sfa-eu for the European one). Either one's start screen takes either disc, and hands one
+ * of the other version to the program for it, when that's next to this one (rt_version_exe). */
+static const struct { const char *id, *exe, *region; } k_versions[] = {
+    {"GF7E01", "sfa", "USA"},
+    {"GF7P01", "sfa-eu", "Europe"},
+};
+
+/* The disc ID of a disc image or an extracted disc folder (id: 7 bytes), or 0. */
+int rt_disc_id(const char *path, char *id) {
+    char p[1100];
+    snprintf(p, sizeof p, "%s/sys/boot.bin", path);
+    FILE *f = fopen(p, "rb");
+    if (!f) f = fopen(path, "rb");
     if (!f) return 0;
     size_t got = fread(id, 1, 6, f);
     fclose(f);
-    return got == 6 && memcmp(id, "GF7E01", 6) == 0;
+    id[6] = 0;
+    return got == 6;
+}
+
+/* For a known disc ID: its region's name (USA, Europe), or NULL. */
+const char *rt_version_region(const char *id) {
+    for (size_t i = 0; i < sizeof k_versions / sizeof k_versions[0]; i++)
+        if (!strcmp(id, k_versions[i].id)) return k_versions[i].region;
+    return NULL;
+}
+
+/* For a disc ID: "" if this program runs it, the path of the program that does if that's next to this
+ * one, else NULL. */
+const char *rt_version_exe(const char *id) {
+    static char path[1100];
+    if (!strcmp(id, RT_GAME_ID)) return "";
+    for (size_t i = 0; i < sizeof k_versions / sizeof k_versions[0]; i++) {
+        if (strcmp(id, k_versions[i].id)) continue;
+        char dir[1024] = "";
+#ifdef _WIN32
+        DWORD n = GetModuleFileNameA(NULL, dir, sizeof dir);
+        if (n == 0 || n >= sizeof dir) dir[0] = 0;
+        const char *ext = ".exe";
+#else
+        ssize_t n = readlink("/proc/self/exe", dir, sizeof dir - 1);
+        dir[n > 0 ? n : 0] = 0;
+        const char *ext = "";
+#endif
+        char *slash = strrchr(dir, '/'), *bslash = strrchr(dir, '\\');
+        if (bslash > slash) slash = bslash;
+        if (slash) *slash = 0;
+        else snprintf(dir, sizeof dir, ".");
+        snprintf(path, sizeof path, "%s/%s%s", dir, k_versions[i].exe, ext);
+        return file_exists(path) ? path : NULL;
+    }
+    return NULL;
+}
+
+/* Run the program for the other version on root, passing on this one's options; returns its exit code
+ * (on Linux and macOS it takes this process's place). */
+static int run_other_version(const char *exe, const char *root, int argc, char **argv, int fullscreen) {
+    const char *args[64];
+    int n = 0;
+    args[n++] = exe;
+    for (int i = 1; i < argc && n < 58; i++)
+        if (argv[i][0] == '-') args[n++] = argv[i];
+    args[n++] = "--play"; /* (the start screen was this program's) */
+    if (fullscreen) args[n++] = "--fullscreen";
+    args[n++] = root;
+    args[n] = NULL;
+    printf("[recomp] %s is the other version of the game: running %s\n", root, exe);
+    fflush(stdout);
+#ifdef _WIN32
+    char cmd[8192] = "";
+    for (int i = 0; i < n; i++) {
+        size_t l = strlen(cmd);
+        snprintf(cmd + l, sizeof cmd - l, "%s\"%s\"", i ? " " : "", args[i]);
+    }
+    STARTUPINFOA si = {sizeof si};
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
+        rt_fatal("couldn't start %s (error %lu)", exe, (unsigned long)GetLastError());
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)code;
+#else
+    execv(exe, (char *const *)args);
+    rt_fatal("couldn't start %s", exe);
+    return 1;
+#endif
+}
+
+/* An image of a version of the game this program, or the one next to it, runs. */
+static int disc_image_id_ok(const char *path) {
+    char id[7];
+    return rt_disc_id(path, id) && rt_version_exe(id) != NULL;
 }
 
 /* Look for the game in `dir`: an extracted disc at orig/GF7E01, or a disc image (.iso/.gcm) of
@@ -1075,8 +1168,12 @@ static int disc_image_id_ok(const char *path) {
  * can't be read directly; *other_format names one if seen. */
 static int find_game_in(const char *dir, char *out, size_t n, char *other_format, size_t on) {
     char probe[1024];
-    snprintf(probe, sizeof probe, "%s/orig/GF7E01/sys/main.dol", dir);
-    if (file_exists(probe)) { snprintf(out, n, "orig/GF7E01"); return 1; }
+    snprintf(probe, sizeof probe, "%s/orig/" RT_GAME_ID "/sys/main.dol", dir);
+    if (file_exists(probe)) { snprintf(out, n, "orig/" RT_GAME_ID); return 1; }
+    for (size_t i = 0; i < sizeof k_versions / sizeof k_versions[0]; i++) { /* the other version's */
+        snprintf(probe, sizeof probe, "%s/orig/%s/sys/main.dol", dir, k_versions[i].id);
+        if (file_exists(probe) && rt_version_exe(k_versions[i].id)) { snprintf(out, n, "orig/%s", k_versions[i].id); return 1; }
+    }
     static const char *const images[] = {".iso", ".gcm"};
     static const char *const others[] = {".rvz", ".wia", ".gcz", ".ciso", ".wbfs", ".nkit.iso"};
 #ifdef _WIN32
@@ -1155,15 +1252,15 @@ static const char *find_game(int required) {
         rt_fatal("%s is a compressed disc image, which can't be read directly. In Dolphin, right-click the "
                  "game, choose Convert File..., pick the ISO format, and put the .iso next to this program.",
                  other);
-    rt_fatal("Star Fox: Assault wasn't found. Put a disc image of it (.iso or .gcm, USA, GF7E01) next to this "
-             "program, or an extracted disc at orig/GF7E01/ (sys/ and files/), or name either on the "
+    rt_fatal("Star Fox: Assault wasn't found. Put a disc image of it (.iso or .gcm, " RT_GAME_REGION ", " RT_GAME_ID ") next to this "
+             "program, or an extracted disc at orig/" RT_GAME_ID "/ (sys/ and files/), or name either on the "
              "command line.");
     return NULL;
 }
 
 static void usage(void) {
     printf("usage: sfa [options] [disc image (.iso/.gcm) or extracted disc folder]\n"
-           "  (without one: an .iso/.gcm or orig/GF7E01 in this folder or next to the program)\n"
+           "  (without one: an .iso/.gcm or orig/" RT_GAME_ID " in this folder or next to the program)\n"
            "  (with neither, a start screen lets you pick the disc and press PLAY)\n"
            "  --play                skip the start screen\n"
            "  --fullscreen          start fullscreen (F11 or Alt+Enter toggles)\n"
@@ -1172,7 +1269,7 @@ static void usage(void) {
            "  --stage=N             start stage N of the stage table instead of Mission 1\n"
            "  --auto-press          press buttons automatically (testing)\n"
            "  --auto-keys=a,w,...   scripted button presses, one per 1.5 s (testing)\n"
-           "  --dump-frames         save every 15th frame to build/GF7E01/frames\n"
+           "  --dump-frames         save every 15th frame to build/" RT_GAME_ID "/frames\n"
            "  --selftest            check the recompiled code and exit\n");
 }
 
@@ -1180,7 +1277,7 @@ const char *g_boot_root;
 
 int main(int argc, char **argv) {
     updater_init(argc, argv); /* the program's folder; removes files a previous update set aside */
-    const char *root = NULL, *sdk_log = "build/GF7E01/sdk_trace.txt";
+    const char *root = NULL, *sdk_log = "build/" RT_GAME_ID "/sdk_trace.txt";
     int run_selftest = 0, dump_frames = 0, no_video = 0, root_given = 0, testing = 0, skip_launcher = 0, fullscreen = 0;
     for (int i = 1; i < argc; i++) {
         int w, h;
@@ -1216,7 +1313,13 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (!testing && !run_selftest) g_force_60fps = launcher_fps60(); /* the saved choice, with or without the start screen */
+    if (root && !run_selftest) { /* a disc of the other version: its program runs it */
+        char id[7];
+        const char *exe = rt_disc_id(root, id) ? rt_version_exe(id) : NULL;
+        if (exe && *exe) return run_other_version(exe, root, argc, argv, fullscreen);
+    }
+    if (!testing && !run_selftest) g_force_60fps = launcher_fps60();
+    if (!testing && !run_selftest) { extern int g_language; g_language = launcher_language(); } /* SFA_LANGUAGE wins (hle.c) */ /* the saved choice, with or without the start screen */
     if (!testing && !run_selftest) { extern int g_coop_setting; g_coop_setting = launcher_coop(); } /* SFA_COOP wins (coop.c) */
     if (!testing && !run_selftest && launcher_draw_far()) { extern double g_draw_distance; g_draw_distance = 3.0; } /* SFA_DRAW_DISTANCE wins (hle.c) */
     if (!testing && !run_selftest) video_set_res_scale(launcher_res_scale()); /* SFA_RES_SCALE wins (video.c) */

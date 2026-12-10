@@ -80,9 +80,9 @@ static void card_init(void) {
     if (g_inited) return;
     g_inited = 1;
     mkdir_p("user");
-    mkdir_p("user/GF7E01");
+    mkdir_p("user/" RT_GAME_ID);
     if (g_card_dir_override) snprintf(g_dir, sizeof g_dir, "%s", g_card_dir_override);
-    else snprintf(g_dir, sizeof g_dir, "user/GF7E01/card_a");
+    else snprintf(g_dir, sizeof g_dir, "user/" RT_GAME_ID "/card_a");
     mkdir_p(g_dir);
 #ifdef _WIN32
     WIN32_FIND_DATAA fd;
