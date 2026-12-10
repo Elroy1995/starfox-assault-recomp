@@ -71,8 +71,9 @@ fn_8001A128
 # OSExitThread marks the current thread as exiting, so its host thread ends once it switches away.
 entry OSExitThread
 # fn_8001D5B4(stage) sets the current stage: copies its stage-table record into the game info at
-# 0x802A2B60 (+0x13C stage, +0x13F play type, which picks the gameplay module). --stage swaps it here.
-entry fn_8001D5B4
+# 0x802A2B60 (+0x13C stage, +0x13F play type, which picks the gameplay module). --stage swaps it here;
+# story co-op puts player 2's port back after it (it makes the story one player each part).
+skip fn_8001D5B4
 # fn_8000ECC8(ctl): the game's main state machine; ctl+0x34 is its state (37 states, jump table at
 # 0x8021D0DC). State 21 ends a stage part and picks the next one from the table at 0x8021CF38.
 # Testing aids in hle.c: SFA_GAME_STATES=1 logs state changes; --skip-part jumps to the next part.
@@ -141,3 +142,15 @@ skip fn_800A8774
 # (bots.c: one person against bots, or netplay) it's drawn with the one-player layout instead of the split
 # screen's, which put it in the middle of the top-left quarter.
 skip fn_801020C8
+# fn_800796A4(parent, port, character, pos, rot, vehicle): creates a player. coop.c (story co-op) adds a second
+# player on port 1 when a story on-foot part creates player 1.
+skip fn_800796A4
+# fn_8003E968: makes the cameras (one per port in game info +0x152); coop.c adds port 2's in story on-foot parts.
+entry fn_8003E968
+# fn_800FC718(hud, which, fill): draws a health bar's fill. In story mode it is placed without the port's HUD
+# offset (lbl_802D7E28/38[port], which the rest of the HUD adds): coop.c adds player 2's.
+skip fn_800FC718
+# fn_801751BC: sends the frame's display lists (coop.c: SFA_COOP_DLSTAT logs how full their buffer got).
+entry fn_801751BC
+# fn_80174078(size, a, b): the display-list buffer, at boot; with story co-op on, coop.c makes it 8 MB.
+skip fn_80174078

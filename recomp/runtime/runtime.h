@@ -57,6 +57,7 @@ void input_load_mappings(void);
 void input_generic_mapping(int device_index);
 int launcher_msaa(void); /* the saved anti-aliasing: MSAA samples, 0 off */
 int launcher_widescreen(void); /* the saved aspect: 0 4:3, 1 16:9 */
+int launcher_coop(void); /* the saved story co-op choice: 1 two players */
 int launcher_res_scale(void); /* the saved internal resolution: 1-4 times, 0 Auto */
 extern int g_force_60fps; /* hle.c: 60 fps option from the launcher (SFA_60FPS overrides) */
 

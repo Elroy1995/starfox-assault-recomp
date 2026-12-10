@@ -304,8 +304,10 @@ static void solo_view(void) {
  * rectangle past the picture's right and bottom edges (a negative position is taken as 0), where
  * nothing it draws can be seen. Cameras past the 4 players' are left to the game. */
 static int g_hidden_view; /* the view being updated now is a bot's, not shown */
+void coop_note_camera(uint32_t cam);
 void rt_hook_8003ED3C(Ctx *c) {
     uint32_t cam = c->r[3], solo = rd32(0x80385D38u);
+    if (ppc_is_ram(cam)) coop_note_camera(cam);
     g_hidden_view = 0;
     if (g_game_state == 22 && ppc_is_ram(cam) && rd32(cam + 0x114) < NPLAYERS && !g_player_cams) {
         g_player_cams = 1; /* the fly-over is over (see solo_view) */
@@ -387,9 +389,11 @@ int rt_skip_801020C8(Ctx *c) {
 
 /* fn_8007FE88(player): the per-player update in VS (and elsewhere). */
 static void veh_report(void);
+void coop_note_update(uint32_t obj);
 void rt_hook_8007FE88(Ctx *c) {
     uint32_t obj = c->r[3];
     if (!ppc_is_ram(obj)) return;
+    coop_note_update(obj);
     uint32_t port = rd8(obj + 0x1FA);
     if (port >= NPLAYERS) return;
     {

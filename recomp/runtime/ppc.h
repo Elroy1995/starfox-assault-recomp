@@ -49,7 +49,10 @@ typedef void (*GuestFn)(Ctx *c);
 
 /* ---- Guest memory --------------------------------------------------------------------------- */
 
-#define PPC_MEM_SIZE 0x01800000u /* 24 MB main RAM */
+#define PPC_GAME_MEM_SIZE 0x01800000u /* 24 MB main RAM: what the game is told it has */
+/* Mapped: the whole 32 MB window (0x80000000-0x81FFFFFF). The game never uses the top 8 MB; the runtime may
+ * (story co-op's bigger display-list buffer, coop.c). */
+#define PPC_MEM_SIZE 0x02000000u
 #define PPC_LC_SIZE 0x4000u      /* 16 KB locked L1 cache at 0xE0000000 */
 
 /* Guest RAM (PPC_MEM_SIZE bytes, mirrored at 0x80000000 and 0xC0000000) lives at a fixed host address,
@@ -66,7 +69,7 @@ extern uint8_t *g_lc;
 uint32_t rt_slow_read(uint32_t addr, int size);
 void rt_slow_write(uint32_t addr, uint32_t value, int size);
 
-/* 0x80000000-0x817FFFFF and 0xC0000000-0xC17FFFFF are plain RAM. */
+/* 0x80000000-0x81FFFFFF and 0xC0000000-0xC1FFFFFF are plain RAM. */
 PPC_INLINE int ppc_is_ram(uint32_t a) {
     return ((a & 0xBE000000u) == 0x80000000u) && ((a & 0x01FFFFFFu) < PPC_MEM_SIZE);
 }

@@ -286,11 +286,11 @@ void rt_watch_hit(uint32_t addr, uint32_t value, int size) {
     printf("\n");
 }
 /* Read watchpoint: SFA_WATCH_READ=<hex address>:<hex length>; each new reader (function and its callers) once,
- * during a VS match (game state 22) only. */
+ * during a VS match or a story stage (game states 22, 16) only. */
 uint32_t g_rwatch_lo = 0xFFFFFFFFu, g_rwatch_len = 0;
 void rt_rwatch_hit(uint32_t addr, int size) {
     extern uint32_t g_game_state;
-    if (g_game_state != 22) return;
+    if (g_game_state != 22 && g_game_state != 16) return;
     Ctx *c = rt_current_ctx();
     if (!c) return;
     uint32_t cur = g_trace_ring[(g_trace_pos - 1) & (RT_TRACE_RING - 1)];
@@ -959,14 +959,14 @@ void rt_boot_setup(const char *root) {
 
     wr32(0x80000020u, 0x0D15EA5Eu);   /* boot magic */
     wr32(0x80000024u, 1);             /* version */
-    wr32(0x80000028u, PPC_MEM_SIZE);  /* physical memory size */
+    wr32(0x80000028u, PPC_GAME_MEM_SIZE);  /* physical memory size */
     wr32(0x8000002Cu, 0x00000003u);   /* console type: retail */
     wr32(0x80000030u, 0);             /* arena lo: 0 = use __ArenaLo */
     wr32(0x80000034u, fst_addr);      /* arena hi: below the FST */
     wr32(0x80000038u, fst_addr);      /* FST location */
     wr32(0x8000003Cu, (uint32_t)size);/* FST max size */
     wr32(0x800000CCu, 0);             /* TV mode: NTSC */
-    wr32(0x800000F0u, PPC_MEM_SIZE);  /* simulated memory size */
+    wr32(0x800000F0u, PPC_GAME_MEM_SIZE);  /* simulated memory size */
     wr32(0x800000F8u, 162000000u);    /* bus clock */
     wr32(0x800000FCu, 486000000u);    /* CPU clock */
     dsp_send(0x8071FEEDu);            /* the DSP greets the task loader after reset */
@@ -1217,6 +1217,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!testing && !run_selftest) g_force_60fps = launcher_fps60(); /* the saved choice, with or without the start screen */
+    if (!testing && !run_selftest) { extern int g_coop_setting; g_coop_setting = launcher_coop(); } /* SFA_COOP wins (coop.c) */
     if (!testing && !run_selftest) video_set_res_scale(launcher_res_scale()); /* SFA_RES_SCALE wins (video.c) */
     if (!testing && !run_selftest) g_widescreen = launcher_widescreen();
     if (!testing && !run_selftest) video_set_msaa(launcher_msaa()); /* SFA_MSAA wins (video.c) */

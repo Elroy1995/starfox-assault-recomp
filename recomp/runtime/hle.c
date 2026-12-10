@@ -389,6 +389,18 @@ void rt_hook_8001D5B4(Ctx *c) {
         fflush(stdout);
     }
 }
+/* (a skip hook, so story co-op can put player 2's port back once the stage is set: coop.c) */
+int rt_skip_8001D5B4(Ctx *c) {
+    static int inside;
+    if (inside) return 0;
+    extern void coop_stage_set(void);
+    rt_hook_8001D5B4(c);
+    inside = 1;
+    rt_call(c, 0x8001D5B4u);
+    inside = 0;
+    coop_stage_set();
+    return 1;
+}
 
 /* fn_80095750(size, size2): sets up the motion pack loader's buffers at stage start (story stages pass
  * 0x7D000, VS 0xCD000). With another story pilot the story buffer gets VS's size, so that character's
@@ -419,18 +431,25 @@ void rt_hook_80095750(Ctx *c) {
  * SFA_NO_PILOT_PICKER=1 skips it too (Fox). */
 extern int g_netplay;
 static int g_story_char = -1;                 /* this stage's character when not Fox, else -1 */
+int g_story_char2 = -1;                       /* story co-op: player 2's, when not Fox (coop.c creates it) */
 static int g_pick_mission = -1, g_pick_char;  /* the mission picked for and its character */
-static int g_pick_choice = -1;                /* the picker's entry (4 = Random), remembered */
+static int g_pick_char2;                      /* story co-op: player 2's character */
+static int g_pick_choice = -1, g_pick_choice2 = -1; /* the pickers' entries (4 = Random), remembered */
 
-static int pick_choice_load(void) {
+static void pick_choice_load(void) {
     FILE *f = fopen("user/story_pilot.cfg", "r");
-    int v = 0;
-    if (f) { if (fscanf(f, "choice=%d", &v) != 1) v = 0; fclose(f); }
-    return v >= 0 && v <= 4 ? v : 0;
+    int v = 0, v2 = 0;
+    if (f) {
+        if (fscanf(f, "choice=%d", &v) != 1) v = 0;
+        if (fscanf(f, " choice2=%d", &v2) != 1) v2 = 0;
+        fclose(f);
+    }
+    g_pick_choice = v >= 0 && v <= 4 ? v : 0;
+    g_pick_choice2 = v2 >= 0 && v2 <= 4 ? v2 : 0;
 }
-static void pick_choice_save(int v) {
+static void pick_choice_save(void) {
     FILE *f = fopen("user/story_pilot.cfg", "w");
-    if (f) { fprintf(f, "choice=%d\n", v); fclose(f); }
+    if (f) { fprintf(f, "choice=%d\nchoice2=%d\n", g_pick_choice, g_pick_choice2); fclose(f); }
 }
 
 /* whether a story mission has a part played on foot (any stage of it whose +4 field is 0) */
@@ -454,28 +473,43 @@ void rt_hook_8005F470(Ctx *c) {
     if (!saved) { for (int i = 0; i < 6; i++) table[i] = rd32(0x8022BE28u + 4u * (uint32_t)i); saved = 1; }
     else for (int i = 0; i < 6; i++) wr32(0x8022BE28u + 4u * (uint32_t)i, table[i]); /* an earlier stage's swap */
     g_story_char = -1;
+    g_story_char2 = -1;
     g_story_char_on = 0;
     g_story_body_swap = 0;
     int story = stage < 0x20 && mission <= 9 && rd8(0x802A2C9Du) == 0;
     if (!story) { fflush(stdout); return; }
 
-    int ch = 0;
-    const char *sc = getenv("SFA_STORY_CHAR");
+    extern int coop_enabled(void);
+    int coop = coop_enabled();
+    int ch = 0, ch2 = 0;
+    const char *sc = getenv("SFA_STORY_CHAR"), *sc2 = getenv("SFA_COOP_CHAR");
     if (sc) ch = atoi(sc);
-    else if (!getenv("SFA_NO_PILOT_PICKER") && !g_netplay) { /* (netplay: the picker would wait on one player alone) */
+    if (sc2) ch2 = atoi(sc2);
+    if ((!sc || (coop && !sc2)) && !getenv("SFA_NO_PILOT_PICKER") && !g_netplay) { /* (netplay: the picker would wait on one player alone) */
         if (part == 1 || mission != (uint32_t)g_pick_mission) { /* a mission's first part (also on a retry) */
-            g_pick_char = 0;
+            g_pick_char = g_pick_char2 = 0;
             if (mission_on_foot((int)mission)) {
-                if (g_pick_choice < 0) g_pick_choice = pick_choice_load();
-                g_pick_char = video_pick_pilot((int)mission + 1, &g_pick_choice);
-                pick_choice_save(g_pick_choice);
-                printf("[stage] pilot for mission %d: %d (entry %d)\n", (int)mission + 1, g_pick_char, g_pick_choice);
+                if (g_pick_choice < 0) pick_choice_load();
+                if (!sc) g_pick_char = video_pick_pilot_for((int)mission + 1, &g_pick_choice, coop ? 1 : 0);
+                if (coop && !sc2 && mission != 2) g_pick_char2 = /* (Mission 3 stays one player: coop.c) */ video_pick_pilot_for((int)mission + 1, &g_pick_choice2, 2);
+                pick_choice_save();
+                printf("[stage] pilot for mission %d: %d (entry %d)", (int)mission + 1, g_pick_char, g_pick_choice);
+                if (coop) printf(", player 2: %d (entry %d)", g_pick_char2, g_pick_choice2);
+                printf("\n");
             }
             g_pick_mission = (int)mission;
         }
-        ch = g_pick_char;
+        if (!sc) ch = g_pick_char;
+        if (!sc2) ch2 = g_pick_char2;
     }
     int wing = rd16(0x80223564u + stage * 0x14) == 2, m3 = mission == 2;
+    /* player 2 (story co-op, on-foot parts; not Mission 3, whose player is a stage object of its own) */
+    if (coop && ch2 >= 1 && ch2 <= 3 && !wing && !m3) {
+        g_story_char2 = ch2;
+        g_story_char_on = 1;
+        wr32(0x8022BE28u + (uint32_t)ch2 * 4u, rd32(0x8022BE10u + (uint32_t)ch2 * 4u));
+        printf("[stage] player 2 is character %d\n", ch2);
+    }
     if (ch < 1 || ch > 3 || wing) {
         if (ch >= 1 && ch <= 3) printf("[stage] riding an Arwing's wing: player 1 is Fox\n");
         wr8(0x802A2CA3u, 0);
@@ -540,6 +574,8 @@ void rt_hook_8000ECC8(Ctx *c) {
         }
         last = st;
         entered = rt_timebase();
+        extern void coop_state_changed(uint32_t st);
+        coop_state_changed(st); /* story co-op: a part's player 2 ends with the part */
         /* --auto-press plays only while a part runs (state 16); results screens and story scenes between
          * parts and missions get the menu taps again */
         video_set_auto_play(st == 16 || st == 22); /* 22: a VS match */
@@ -849,11 +885,14 @@ static void story_char_load_now(Ctx *c) {
     log_pack_buffer("with the character's");
     fflush(stdout);
 }
+static void story_char_queue_one(Ctx *c, int ch);
 static void story_char_queue(Ctx *c) {
     if (!g_story_char_pending) return;
     g_story_char_pending = 0;
-    int ch = g_story_char;
-    if (ch < 0 || ch > 3) return;
+    if (g_story_char >= 1 && g_story_char <= 3) story_char_queue_one(c, g_story_char);
+    if (g_story_char2 >= 1 && g_story_char2 <= 3 && g_story_char2 != g_story_char) story_char_queue_one(c, g_story_char2);
+}
+static void story_char_queue_one(Ctx *c, int ch) {
     log_pack_buffer("after the stage's assets");
     int16_t model = (int16_t)rd16(0x80229120u + 0x40 + ch * 2), tex = (int16_t)rd16(0x80229120u + 0x58 + ch * 2);
     int16_t anim = (int16_t)rd16(0x80229120u + 0x64 + ch * 2);
@@ -981,9 +1020,11 @@ void rt_hook_80169524(Ctx *c) {
  * layer: his story body has a head of its own) through the head object at +0x104, only while that
  * object's fade (+0x1AC) is above 0.1 (it drops while aiming), with that fade in its alpha. Another story
  * pilot's second model is the whole head, so it's always drawn at full fade. */
+static int g_draw_char = -1; /* the character of the story player being drawn, when not Fox */
 void rt_hook_80077F1C(Ctx *c) {
-    uint32_t p = c->r[3], head = rd32(p + 0x104);
-    if (g_story_char > 0 && g_story_body_swap == 0 && rd8(p + 0x1FA) == 0 && head) wr32(head + 0x1AC, 0x3F800000u);
+    uint32_t p = c->r[3], head = rd32(p + 0x104), port = rd8(p + 0x1FA);
+    g_draw_char = g_story_body_swap ? -1 : port == 0 ? g_story_char : port == 1 ? g_story_char2 : -1;
+    if (g_draw_char > 0 && head) wr32(head + 0x1AC, 0x3F800000u);
 }
 
 /* fn_8016106C(model ID, mode): sets the low bits of each of the model's materials (the cull mode, it seems).
@@ -991,7 +1032,7 @@ void rt_hook_80077F1C(Ctx *c) {
  * 1 after, for Fox's head layer; another story pilot's VS head shows its inside that way (the face from
  * behind), so it keeps mode 1. */
 void rt_hook_8016106C(Ctx *c) {
-    if (g_story_char > 0 && g_story_body_swap == 0 && c->lr == 0x800782C0u) c->r[4] = 1;
+    if (g_draw_char > 0 && c->lr == 0x800782C0u) c->r[4] = 1;
 }
 
 
@@ -1035,7 +1076,8 @@ static int wide_view(uint32_t cam) {
     extern int g_net_solo;
     if (g_net_solo && g_game_state == 22) return 1; /* netplay, a view each: every view alike (bots.c) */
     float w = u2f(rd32(cam + 0x18));
-    return w >= 632.0f || (g_game_state == 22 && w >= 300.0f);
+    extern uint32_t g_coop_p2; /* story co-op (coop.c): its split screen's views too */
+    return w >= 632.0f || ((g_game_state == 22 || (g_coop_p2 && g_game_state == 16)) && w >= 300.0f);
 }
 
 /* Culling margin. The draw functions cull an object when its bounding sphere is wholly outside the

@@ -28,7 +28,8 @@ add_custom_command(OUTPUT "${FONTS_C}"
   DEPENDS fonts/font_western.bin fonts/font_japanese.bin tools/embed_fonts.cmake
   COMMENT "Embedding the system fonts")
 
-add_executable(sfa "${FONTS_C}" runtime/runtime.c runtime/hle.c runtime/threads.c runtime/dvd.c runtime/gx.c runtime/video.c runtime/card.c runtime/ax.c runtime/launcher.c runtime/updater.c runtime/bots.c runtime/netplay.c runtime/online.c runtime/texpack.c runtime/mods.c runtime/texscale.c ${GENERATED_SOURCES})
+add_executable(sfa "${FONTS_C}" runtime/runtime.c runtime/hle.c runtime/threads.c runtime/dvd.c runtime/gx.c runtime/video.c runtime/card.c runtime/ax.c runtime/launcher.c runtime/updater.c runtime/bots.c runtime/netplay.c runtime/online.c runtime/texpack.c runtime/mods.c
+    runtime/coop.c runtime/texscale.c ${GENERATED_SOURCES})
 # The release version (recomp/VERSION, bumped for each release): shown on the start screen and compared
 # with GitHub's releases by the updater.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" SFA_VERSION LIMIT_COUNT 1)

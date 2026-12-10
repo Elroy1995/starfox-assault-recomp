@@ -1409,7 +1409,7 @@ const uint8_t *font_widths(void);
 #define GL_ONE_MINUS_SRC_ALPHA 0x0303
 
 static const char *const k_pilots[5] = {"Fox", "Falco", "Slippy", "Krystal", "Random"};
-static volatile int g_pick_active, g_pick_sel, g_pick_mission;
+static volatile int g_pick_active, g_pick_sel, g_pick_mission, g_pick_player; /* (player: 0 one player, 1-2 co-op) */
 static char g_pick_note[64]; /* under the choices once confirmed (which pilot Random gave) */
 
 static GLuint g_ui_prog, g_ui_vao, g_ui_vbo, g_ui_font;
@@ -1531,7 +1531,9 @@ static void draw_picker(int ww, int wh) {
     char title[48];
     snprintf(title, sizeof title, "MISSION %d", g_pick_mission);
     ui_text_centered(title, cx, py + 26 * s, 18 * s, muted, 0);
-    ui_text_centered("Choose your pilot", cx, py + 52 * s, 40 * s, white, 1);
+    ui_text_centered(g_pick_player == 1 ? "Player 1: choose your pilot" : g_pick_player == 2 ? "Player 2: choose your pilot"
+                                                                                : "Choose your pilot",
+                     cx, py + 52 * s, 40 * s, white, 1);
     float bw = 168 * s, bh = 96 * s, gap = 18 * s, bx = cx - (5 * bw + 4 * gap) / 2, by = py + 124 * s;
     for (int i = 0; i < 5; i++) {
         float x = bx + i * (bw + gap);
@@ -1680,8 +1682,12 @@ static void present_picker(void) {
 /* Called by the game thread before a story mission (hle.c): shows the picker until the player confirms
  * and returns the character (0 Fox, 1 Falco, 2 Slippy, 3 Krystal). *choice is the highlighted entry on
  * entry (4 = Random) and the confirmed one on return. */
-int video_pick_pilot(int mission, int *choice) {
+int video_pick_pilot(int mission, int *choice) { return video_pick_pilot_for(mission, choice, 0); }
+
+/* The same for one player of story co-op (player 1 or 2, on that controller); player 0: no co-op. */
+int video_pick_pilot_for(int mission, int *choice, int player) {
     g_pick_mission = mission;
+    g_pick_player = player;
     g_pick_sel = *choice >= 0 && *choice < 5 ? *choice : 0;
     g_pick_note[0] = 0;
     g_pick_active = 1;
@@ -1689,7 +1695,7 @@ int video_pick_pilot(int mission, int *choice) {
     int last_dir = 0, released = 0;
     while (!g_quit) {
         PadState p;
-        get_pad(0, &p);
+        get_pad(player == 2 ? 1 : 0, &p);
         int dir = (p.buttons & 0x1) || p.stick_x < -60 ? -1 : (p.buttons & 0x2) || p.stick_x > 60 ? 1 : 0;
         if (dir && dir != last_dir) g_pick_sel = (g_pick_sel + dir + 5) % 5;
         last_dir = dir;

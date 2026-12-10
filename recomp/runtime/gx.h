@@ -124,6 +124,7 @@ void video_start(int dump_frames);
 /* Story pilot picker (video.c): waits for the player's choice; returns the character (0-3), *choice = the
  * highlighted entry in (4 = Random) and the confirmed one out. */
 int video_pick_pilot(int mission, int *choice);
+int video_pick_pilot_for(int mission, int *choice, int player); /* story co-op: player 1 or 2 picks on their controller */
 extern int g_widescreen;
 extern int g_tex_upscale; /* automatic texture upscaling: 0/1 off, 2 or 4 (xBR, texscale.c) */ /* 16:9: wider 3D views, shown 4/3 as wide (gx.c, video.c) */
 void video_set_msaa(int samples); /* anti-aliasing: 0 off, 2, 4 or 8 samples; before video_start */

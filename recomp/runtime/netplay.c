@@ -984,7 +984,7 @@ static void wait_for(uint32_t frame) {
 static uint64_t ram_hash(void) {
     const uint64_t *w = (const uint64_t *)g_mem;
     uint64_t h = 1469598103934665603ull;
-    for (uint32_t i = 0; i < PPC_MEM_SIZE / 8; i += 64) h = (h ^ w[i]) * 1099511628211ull;
+    for (uint32_t i = 0; i < PPC_GAME_MEM_SIZE / 8; i += 64) h = (h ^ w[i]) * 1099511628211ull;
     return h;
 }
 

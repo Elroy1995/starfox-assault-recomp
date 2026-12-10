@@ -1640,9 +1640,9 @@ static void efb_copy(uint32_t v) {
         }
         {
             static int dbg = -1, shown;
-            if (dbg < 0) dbg = getenv("SFA_FRAME_DEBUG") != NULL;
+            if (dbg < 0) dbg = getenv("SFA_FRAME_DEBUG") ? (atoi(getenv("SFA_FRAME_DEBUG")) > 1 ? atoi(getenv("SFA_FRAME_DEBUG")) : 22) : 0; /* =<game state> (VS: 22) */
             extern uint32_t g_game_state;
-            if (dbg && g_game_state == 22 && shown < 6 && g_frame_number % 200 == 0) {
+            if (dbg && g_game_state == (uint32_t)dbg && shown < 40 && g_frame_number % 200 == 0) {
                 shown++;
                 printf("[frame] %u batches, %u clears, %u copies\n", f->nbatches, f->nclears, f->nefb_copies);
                 for (uint32_t k = 0; k < f->nclears; k++)
@@ -1665,6 +1665,17 @@ static void efb_copy(uint32_t v) {
                         printf("[frame]   batch %u: scissor %u,%u-%u,%u\n", k, sc[0], sc[1], sc[2], sc[3]);
                         memcpy(last, sc, sizeof last);
                     }
+                }
+                /* (story co-op) small draws in the right-hand view: a fade or cover quad shows here */
+                for (uint32_t k = 0, n = 0; k < f->nbatches && n < 24; k++) {
+                    const GxBatch *bt = &f->batches[k];
+                    if (bt->state.scissor[0] != 321 || bt->count > 6) continue;
+                    const GxVertex *v0 = &f->verts[bt->first];
+                    n++;
+                    printf("[frame]   right view batch %u: %u verts tex %u blend %u(%u,%u) z %u c0 %.2f,%.2f,%.2f,%.2f "
+                           "pos %.1f,%.1f w %.2f\n", k, bt->count, bt->state.texture[0], bt->state.blend_enable,
+                           bt->state.blend_src, bt->state.blend_dst, bt->state.z_enable, v0->c0[0], v0->c0[1], v0->c0[2],
+                           v0->c0[3], v0->x / v0->w, v0->y / v0->w, v0->w);
                 }
                 fflush(stdout);
             }
