@@ -81,9 +81,11 @@ static inline __attribute__((always_inline)) double curve_length_core(Ctx *c) {
         for (int i = 0; i < 3; i++) p[k][i] = u2f(rd32(c->r[3 + k] + 4u * (uint32_t)i));
     double t = rs(u2f(rd32(0x80389BE4u))), len = t, one = rs(u2f(rd32(0x80389C00u)));
     double three = rs(u2f(rd32(0x80389C04u))), step = rs(u2f(rd32(0x80389C08u))), end = c->f[1].ps0;
-    uint32_t r2 = c->r[2]; /* fn_8015ECE4's constants, small-data relative */
-    double k0 = rs(u2f(rd32(r2 - 0x40B0u))), k_half = u2d(rd64(r2 - 0x40A8u)), k_three = u2d(rd64(r2 - 0x40A0u));
-    double k_neg = u2d(rd64(r2 - 0x4098u)), k_nan = rs(u2f(rd32(0x80385AA8u)));
+    /* fn_8015ECE4's constants (small data, r2 - 0x40B0 .. - 0x4098 in the USA program), by address: r2 differs
+     * between versions, and port_runtime.py translates addresses, not offsets (read through the European
+     * program's r2 they were 176 and garbage, and paths and cameras in flight jumped) */
+    double k0 = rs(u2f(rd32(0x8038AB70u))), k_half = u2d(rd64(0x8038AB78u)), k_three = u2d(rd64(0x8038AB80u));
+    double k_neg = u2d(rd64(0x8038AB88u)), k_nan = rs(u2f(rd32(0x80385AA8u)));
     float prev[3] = {p[0][0], p[0][1], p[0][2]};
     while (t <= end) {
         double f9 = rs(one - t), f8 = rs(t * t);

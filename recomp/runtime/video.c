@@ -372,6 +372,17 @@ static void get_pad(int port, PadState *out) {
         extern uint32_t g_game_state;
         if (turn && g_game_state == 22) { memset(out, 0, sizeof *out); out->connected = 1; out->stick_x = (int8_t)turn; return; }
     }
+    { /* SFA_P1_WEAVE=<x> (testing): in a story part (state 16) player 1 steers left and right, 2 s each, stick x = x */
+        static int weave = -1000;
+        if (weave == -1000) weave = getenv("SFA_P1_WEAVE") ? atoi(getenv("SFA_P1_WEAVE")) : 0;
+        extern uint32_t g_game_state;
+        if (weave && g_game_state == 16) {
+            memset(out, 0, sizeof *out);
+            out->connected = 1;
+            out->stick_x = (int8_t)((SDL_GetTicks() / 2000) % 2 ? weave : -weave);
+            return;
+        }
+    }
     if (g_pad_lock) {
         SDL_LockMutex(g_pad_lock);
         PadState a = g_kbd, b = g_ctl[0];
@@ -1341,8 +1352,16 @@ static void render(GxFrame *f) {
         static int dumped;
         static int in22, skip = -1; /* SFA_DUMP_SKIP=<n>: not the first n frames of the match */
         if (skip < 0) skip = getenv("SFA_DUMP_SKIP") ? atoi(getenv("SFA_DUMP_SKIP")) : 0;
+        static int from = -1; /* SFA_DUMP_FROM=<n>: from frame n on (and SFA_DUMP_TO=<n>: up to frame n) */
+        static unsigned to;
+        if (from < 0) { from = getenv("SFA_DUMP_FROM") ? atoi(getenv("SFA_DUMP_FROM")) : 0;
+                        to = getenv("SFA_DUMP_TO") ? (unsigned)atoi(getenv("SFA_DUMP_TO")) : ~0u; }
         if (g_game_state == 22) in22++;
-        if (getenv("SFA_DUMP_EVERY") && !getenv("SFA_DUMP_ALL") && (g_game_state != 22 || dumped >= 400 || in22 < skip)) { /* (then only 400, in a VS match; SFA_DUMP_ALL=1: everywhere) */ }
+        static unsigned in16; /* SFA_DUMP_PLAY=1: FROM and TO count frames played (state 16) instead */
+        if (g_game_state == 16) in16++;
+        unsigned at = getenv("SFA_DUMP_PLAY") ? (g_game_state == 16 ? in16 : 0) : f->number;
+        if (at < (unsigned)from || at > to) { }
+        else if (getenv("SFA_DUMP_EVERY") && !getenv("SFA_DUMP_ALL") && (g_game_state != 22 || dumped >= 400 || in22 < skip)) { /* (then only 400, in a VS match; SFA_DUMP_ALL=1: everywhere) */ }
         else if (n++ % every == 0 && ++dumped) write_bmp(path, pix, SX(sx + sw) - SX(sx), sh * g_rs); /* every 15th frame */
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
