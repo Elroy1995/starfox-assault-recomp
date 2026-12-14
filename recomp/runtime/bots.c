@@ -210,6 +210,8 @@ static uint64_t g_charsel_tb, g_charsel_open_tb;
 static uint32_t g_charsel_obj; /* the screen object (the hook's argument) */
 static uint32_t g_charsel_session; /* counts openings of the screen */
 void rt_hook_90C02BE4(Ctx *c) {
+    extern int g_story_select_open; /* story co-op uses the screen (coop.c): no bots there */
+    if (g_story_select_open) return;
     uint64_t t = rt_timebase();
     if (!g_charsel_tb || t - g_charsel_tb > 40500000ull) { /* opened (closed for over a second before) */
         g_charsel_session++;

@@ -52,6 +52,7 @@
 | ⚡ **60 fps** | Flight missions run at 60 like the original; an option runs on-foot missions and VS at 60 too. |
 | 🎮 **Controllers** | Any SDL controller (the Steam Deck's own included) or keyboard, up to four players. |
 | 🤖 **VS bots** | Fill empty VS slots with computer players, pick their character and handicap; they fly Arwings and drive the Landmaster. |
+| 🤝 **Story co-op** *(beta)* | Play the story with a friend on a split screen: pick **CO-OP MODE** on the title menu, and both players choose their pilot and ready up before each mission. Still in beta; Mission 3 is one player only. |
 | 🧑‍🚀 **Story as anyone** | Play the story missions' on-foot parts as Falco, Slippy or Krystal instead of Fox. |
 | 🧩 **Mods** | Drop-in folders replace any of the game's files: models, textures, levels, music, text. |
 | 🖼️ **HD texture packs** | Dolphin texture packs work as they are. |
@@ -88,6 +89,11 @@ Any game controller works out of the box. The keyboard is player 1:
 | START | Enter |
 
 F11 or Alt+Enter toggles fullscreen.
+
+**Story co-op (beta):** on the title menu, press down past BONUS GAME to **CO-OP MODE** and press **A**. Before each mission both players pick a pilot and get ready; player 1 can press **START** to play alone. Use two controllers, or the keyboard and one controller.
+
+> [!NOTE]
+> Story co-op is in **beta**: it's still being tested and may have bugs. Mission 3 is one player only for now, and since split screen draws everything twice, a slower PC may drop from 60 fps to 30 in places. Please report problems in [Issues](https://github.com/Elroy1995/starfox-assault-recomp/issues).
 
 **Bots in VS mode:** on the character screen, press **Z** (RB / R1) to add a bot, choose its character and handicap with left/right and **A**. **L** removes the last bot.
 

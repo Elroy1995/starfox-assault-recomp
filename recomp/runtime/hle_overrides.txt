@@ -106,6 +106,9 @@ entry fn_8003ED3C
 # m2:fn_6_2BE4: the VS character-select screen's per-frame update (menus module m2); bots.c notes when
 # it runs, so bots press buttons in menus only there (to join and ready up).
 entry m2:fn_6_2BE4
+# m2:fn_6_3D84: the menus' draw, once a frame; coop.c sends a story mission through VS mode's Select Player
+# screen (story co-op: join, pilots, ready) and logs the screens with SFA_MENU_TRACE=1 (testing).
+entry m2:fn_6_3D84
 # VIWaitForRetrace: the game's frame end always waits for the next retrace after swapping buffers;
 # after a frame that ran late, hle.c skips that wait (the SDK's loop otherwise), so a frame 1 ms late
 # isn't held for a whole extra 16.7 ms.
@@ -118,6 +121,12 @@ fn_800FA400
 entry fn_80169524
 # fn_80077F1C(player): the player draw; with another story pilot, hle.c keeps player 1's head drawn.
 entry fn_80077F1C
+# Mission 3 is on rails (its camera object, fn_800AC854, carries player 1) and game info +0x14A bit 4 makes the ordinary players'
+# update (fn_8007871C), late update (fn_80078594) and draw (fn_80077F1C) do nothing: for story co-op's
+# player 2 (testing only, SFA_COOP_M3=1), coop.c runs them with those bits off.
+skip fn_8007871C
+skip fn_80078594
+skip fn_80077F1C
 # fn_8016106C(model ID, mode): sets a model's material mode bits; with another story pilot, hle.c keeps
 # player 1's head at mode 1 while it's drawn.
 entry fn_8016106C

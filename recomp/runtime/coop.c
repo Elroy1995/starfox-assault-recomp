@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "runtime.h"
+#include "gx.h"
 
 uint32_t g_coop_p2; /* player 2's object, 0 when there is none */
 static int g_coop_cams; /* this part's cameras include player 2's (rt_hook_8003E968) */
@@ -27,7 +29,35 @@ static int g_coop_made; /* player 2 was made for this part's cameras */
 static uint32_t g_upd_calls, g_p2_stamp; /* players' updates so far; the count at player 2's last */
 static uint32_t g_coop_wing2; /* a flight part: player 2's Arwing (else 0) */
 
+
 static float rdf(uint32_t a) { uint32_t v = rd32(a); float f; memcpy(&f, &v, 4); return f; }
+
+static int g_coop_m3; /* this stage is Mission 3's (stage table +0 == 2) */
+
+/* (Testing only, SFA_COOP_M3=1: Mission 3 is on rails and stays one player otherwise.) There game info +0x14A
+ * bit 4 makes the ordinary players' update (fn_8007871C), late update (fn_80078594) and draw (fn_80077F1C) return
+ * at once: the players there are stand-ins, and the mission's own camera object (fn_800AC854, at 0x80386070)
+ * carries player 1 along. For player 2's own calls the bits are off, so it walks as in Mission 2. */
+static int coop_m3_call(Ctx *c, uint32_t fn) {
+    static int inside;
+    uint32_t gi = 0x802A2B60u;
+    if (inside || !g_coop_m3 || !g_coop_p2 || c->r[3] != g_coop_p2 || !(rd16(gi + 0x14A) & 4)) return 0;
+    /* Mission 3 sets 0x07FC there (Mission 2: 0): bit 4 stops the update and draw, bit 0x20 zeroes the controls
+     * (fn_8007FE88, before it reads the pad), and the rest switch off other parts of the ordinary player; all
+     * of them are off for player 2's own calls, so it plays as in Mission 2 */
+    uint32_t lr = c->lr;
+    uint16_t flags = rd16(gi + 0x14A), mask = 0x07FCu;
+    wr16(gi + 0x14A, (uint16_t)(flags & ~mask));
+    inside = 1;
+    rt_call(c, fn);
+    inside = 0;
+    wr16(gi + 0x14A, (uint16_t)((rd16(gi + 0x14A) & ~mask) | (flags & mask)));
+    c->lr = lr;
+    return 1;
+}
+int rt_skip_8007871C(Ctx *c) { return coop_m3_call(c, 0x8007871Cu); }
+int rt_skip_80078594(Ctx *c) { return coop_m3_call(c, 0x80078594u); }
+int rt_skip_80077F1C(Ctx *c) { return coop_m3_call(c, 0x80077F1Cu); }
 
 /* the screen layout: game info's ports, player count and index, and each camera's target and current rectangle */
 static void coop_log_layout(const char *when) {
@@ -47,14 +77,33 @@ static void coop_log_layout(const char *when) {
     fflush(stdout);
 }
 
-int g_coop_setting; /* the start screen's "Story co-op" (runtime.c); SFA_COOP=0/1 wins */
+int g_coop_setting; /* the start screen's "Story co-op" (runtime.c, hidden for now): the first mission's answer */
+static int g_coop_now = -1; /* this mission's: the in-game "How many players?" (coop_set_players), else -1 */
 
+/* SFA_COOP=0/1 (testing) wins and isn't asked; else the players' answer before this mission */
 static int coop_on(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("SFA_COOP") ? atoi(getenv("SFA_COOP")) != 0 : g_coop_setting;
-    return on;
+    static int env = -2;
+    if (env == -2) env = getenv("SFA_COOP") ? atoi(getenv("SFA_COOP")) != 0 : -1;
+    if (env >= 0) return env;
+    return g_coop_now >= 0 ? g_coop_now : g_coop_setting;
 }
 int coop_enabled(void) { return coop_on(); }
+int coop_forced(void) { return getenv("SFA_COOP") != NULL; }
+
+/* Before a story mission (hle.c, from the in-game "How many players?"): two players or one for this mission. Going
+ * back to one forgets the last mission's player 2 (its objects are gone with that mission). */
+void coop_set_players(int two) {
+    g_coop_now = two ? 1 : 0;
+    if (!two) {
+        g_coop_p2 = 0;
+        g_coop_wing2 = 0;
+        g_coop_made = 0;
+        g_coop_cams = 0;
+        g_coop_regroup = 0;
+    }
+    printf("[coop] this mission: %s\n", two ? "two players" : "one player");
+    fflush(stdout);
+}
 
 /* Calls a game function from an entry hook (whose function's own arguments are still in the registers): the
  * registers are kept and put back afterwards. */
@@ -171,12 +220,24 @@ int rt_skip_800796A4(Ctx *c) {
     c->r[7] = rot2;
     c->r[8] = 0;
     g_coop_wing2 = 0;
-    if (veh1 && part_on("FLIGHT")) {
-        /* a flight part: m9 built player 1's Arwing with fn_80050F24(game info +0x188) and set port 0's +0x15 just
-         * before; player 2 gets one of its own the same way */
+    uint32_t kind1 = veh1 ? rd32(veh1 + 0x20) : 0; /* player 1's vehicle, by its update function */
+    if (veh1 && part_on("FLIGHT") && kind1 != 0x800514B8u && kind1 != 0x8004AE38u) {
+        printf("[coop] player 1's vehicle %08X (update %08X) is a kind player 2 can't be given: no vehicle\n", veh1, kind1);
+        fflush(stdout);
+    }
+    if (veh1 && part_on("FLIGHT") && (kind1 == 0x800514B8u || kind1 == 0x8004AE38u)) {
+        /* a flight part: player 2 gets a vehicle of its own, built the way player 1's was. Most story flight
+         * parts (m9) use fn_80050F24(game info +0x188); Mission 8's Arwing is the VS one, fn_8004A790(game info
+         * +0x188, pos, yaw, 0) (as fn_8003AB80 builds it) */
         uint32_t r4 = c->r[4], r5 = c->r[5], r6 = c->r[6], r7 = c->r[7];
         c->r[3] = rd32(gi + 0x188);
-        rt_call(c, 0x80050F24u);
+        if (kind1 == 0x8004AE38u) {
+            c->r[4] = pos2;
+            c->r[5] = (uint32_t)(int32_t)(int16_t)rd16(rot2 + 2);
+            c->r[6] = 0;
+            rt_call(c, 0x8004A790u);
+        } else
+            rt_call(c, 0x80050F24u);
         g_coop_wing2 = c->r[3];
         wr8(gi + 0x48 + 0x15, rd8(gi + 0x15));
         printf("[coop] flight part: player 1's Arwing %08X, player 2's %08X\n", veh1, g_coop_wing2);
@@ -202,11 +263,14 @@ int rt_skip_800796A4(Ctx *c) {
     wr8(0x802A2B60u + 0x152, rd8(0x802A2B60u + 0x152) | 2);
     if (part_on("COUNT")) { wr8(0x802A2B60u + 0x153, 2); wr8(0x802A2B60u + 0x156, 1); }
     printf("[coop] player 1 %08X, player 2 %08X\n", p1, g_coop_p2);
-    if (g_coop_p2 && g_coop_wing2 && rd32(0x802B2B04u) && part_on("CAM")) { /* camera 2 follows its Arwing */
+    /* camera 2 follows its Arwing (m9's kind; Mission 8's VS Arwing is followed through its pilot, as in VS) */
+    if (g_coop_p2 && g_coop_wing2 && rd32(g_coop_wing2 + 0x20) == 0x800514B8u && rd32(0x802B2B04u) && part_on("CAM")) {
         c->r[3] = 1;
         c->r[4] = g_coop_wing2;
         rt_call(c, 0x800433ECu); /* fn_800433EC(port, vehicle), as m9 does for port 0 */
         printf("[coop] camera 2 follows player 2's Arwing\n");
+    } else if (g_coop_wing2) { /* Mission 8's VS Arwing: its builder already set camera 2 on it (fn_80042068) */
+        printf("[coop] camera 2 follows player 2's Arwing (set by the Arwing)\n");
     } else if (g_coop_p2 && rd32(0x802B2B04u) && part_on("CAM")) { /* camera 2 follows player 2 (VS on foot) */
         c->r[3] = 1;
         c->r[4] = g_coop_p2;
@@ -319,6 +383,21 @@ void coop_note_update(uint32_t obj) {
     if (obj == g_coop_p2) g_p2_stamp = g_upd_calls;
     static uint32_t n[4];
     if (port > 3) return;
+    if (port == 1 && obj == g_coop_p2 && getenv("SFA_COOP_DUMP") && n[1] % 120 == 0)
+    {
+        extern uint32_t g_game_state;
+        printf("[coop] player 2 (update %u): state %d pos %.1f %.1f %.1f +1FC %02X %02X; game info +14A %04X, game state %u\n",
+               n[1], (int8_t)rd8(obj + 0x1FE), rdf(obj + 0x70), rdf(obj + 0x74), rdf(obj + 0x78), rd8(obj + 0x1FC),
+               rd8(obj + 0x1FD), rd16(0x802A2B60u + 0x14A), g_game_state);
+        if (g_coop_wing2) {
+            uint32_t w1 = rd32(0x802A2B60u) ? rd32(rd32(0x802A2B60u) + 0xF0) : 0;
+            printf("[coop]   cameras follow %08X %08X\n", rd32(0x802B2B00u) ? rd32(rd32(0x802B2B00u) + 0x150) : 0,
+                   rd32(0x802B2B04u) ? rd32(rd32(0x802B2B04u) + 0x150) : 0);
+            printf("[coop]   aboard %08X; Arwing 2 pos %.1f %.1f %.1f; player 1 aboard %08X at %.1f %.1f %.1f\n",
+                   rd32(obj + 0xF0), rdf(g_coop_wing2 + 0x70), rdf(g_coop_wing2 + 0x74), rdf(g_coop_wing2 + 0x78), w1,
+                   w1 ? rdf(w1 + 0x70) : 0.0f, w1 ? rdf(w1 + 0x74) : 0.0f, w1 ? rdf(w1 + 0x78) : 0.0f);
+        }
+    }
     if (port == 1 && obj == g_coop_p2 && rt_current_ctx()) {
         extern uint32_t g_game_state;
         if (g_coop_wing2) g_coop_regroup = 0; /* (flight: no regroup or respawn on foot; see the log) */
@@ -404,7 +483,11 @@ void rt_hook_8003E968(Ctx *c) {
      * players made by fn_800796A4 are frozen stand-ins there (game info +0x14A bit 4), so a player 2 would never
      * move: that mission stays one player */
     uint32_t stage = rd8(0x802A2B60u + 0x13C);
-    int mission3 = stage < 64 && rd8(0x80223560u + stage * 0x14u) == 2 && part_on("M3SOLO");
+    g_coop_m3 = stage < 64 && rd8(0x80223560u + stage * 0x14u) == 2;
+    /* Mission 3 is an on-rails section (the game moves player 1 along a set path; aim, shoot, jump): a free-walking
+     * player 2 is left behind, so it stays one player unless SFA_COOP_M3=1 (testing: player 2 walks there, see
+     * coop_m3_call) */
+    int mission3 = g_coop_m3 && !(getenv("SFA_COOP_M3") && atoi(getenv("SFA_COOP_M3")) != 0);
     if (mission3 || (strncmp(caller, "m8:", 3) && strncmp(caller, "m9:", 3))) {
         printf("[coop] cameras made by %s%s: not a part with players, no player 2\n", caller,
                mission3 ? " (Mission 3)" : "");
@@ -524,10 +607,11 @@ void rt_hook_801751BC(Ctx *c) {
 /* fn_80174078(size, a, b), from main at boot: allocates the display-list buffer (3 MB, split into two halves, one
  * frame each) and sets up the graphics. Two views of a big room (Mission 2's second part) overflow a 1.5 MB half
  * (measured 1.55 MB just before a crash; one view of a closing scene already takes 1.33 MB), and the frame's list
- * of display lists runs into garbage. With co-op on, the buffer is 8 MB in the top of the 32 MB the runtime maps,
- * which the game (told it has 24 MB) never uses: 4 MB a frame. */
+ * of display lists runs into garbage. The buffer is 8 MB in the top of the 32 MB the runtime maps,
+ * which the game (told it has 24 MB) never uses: 4 MB a frame. It's set up at boot whether or not anyone picks two
+ * players later (the in-game "How many players?" comes before each mission). */
 int rt_skip_80174078(Ctx *c) {
-    if (!coop_on() || !part_on("BIGDL")) return 0;
+    if (!part_on("BIGDL")) return 0;
     uint32_t a = c->r[4], b = c->r[5], buf = 0x81800000u, size = 0x00800000u;
     memset(ppc_ram(buf), 0, size);
     c->r[3] = buf;
@@ -540,4 +624,280 @@ int rt_skip_80174078(Ctx *c) {
     printf("[coop] display-list buffer: %u MB at %08X (two halves, one frame each)\n", size >> 20, buf);
     fflush(stdout);
     return 1;
+}
+
+
+/* Story co-op through the game's own VS "Select Player" screen. The menus (module m2) are one object whose
+ * +0x20 is the running menu's update (fn_6_FA40 the story's, fn_6_6918 VS mode's), +0x50 the screen and
+ * +0x1D4 the page (fn_6_D4AC(obj, page)); fn_6_D510(obj, n) starts the page's animation n, and +0x88 = 1
+ * once it has played.
+ * - The story launches a mission at screen 0x57 (a fade; 0x58 then sets up the stage with fn_6_11184 and
+ *   ends the menus). When the draw (fn_6_3D84, after the update) sees screen 0x57 it hands the menus to VS
+ *   mode's update at its screen 0x2B (leaving stage select), which sets up Select Player itself on the next
+ *   update (the slots, screen 6, page 3): with 0x802995E0+0x1A (players) = 2 and +0x10 (the game mode) = 2,
+ *   VS, which the pilots' models need (set up by hand instead, the page's model crashed).
+ * - VS screen 8 (everyone ready: it would start a match) is taken back to the story's screen 0x57 with
+ *   page 7, so the mission starts. Player 1 ready with nobody on player 2 (VS mode waits for two): START
+ *   starts it for one player, as a hint over the picture says. VS screen 0xA (B on an empty slot: back to
+ *   stage select) goes back to the story's screen 0x4E (the mission's A/B prompt), its page as it was.
+ * - The keyboard and one controller (no second one): the first to press A or START is player 1, the other
+ *   player 2 (video.c's keyboard split), kept into the mission when both play.
+ * - The story keeps its own fields in the slots' bytes (+0x2FD the profile, +0x303 the level), so they are
+ *   saved first and put back, with the player count and game mode.
+ * - bots.c stays out of it (no bots on this screen).
+ * Slot word 0 is the step (1 empty, 3 choosing, 8 handicap, 11 ready), +0x11 the character.
+ * SFA_STORY_SELECT=0 turns it off; netplay never uses it. */
+#if RT_GAME_PAL /* the functions' offsets in module m2 (the European disc's differ) */
+#define M2_STORY 0xFE18u
+#define M2_VS 0x6B28u
+#define M2_PAGE 0xD89Cu
+#else
+#define M2_STORY 0xFA40u /* fn_6_FA40, the story menus' update */
+#define M2_VS 0x6918u    /* fn_6_6918, VS mode's */
+#define M2_PAGE 0xD4ACu  /* fn_6_D4AC(obj, page) */
+#endif
+int g_menu_pick_valid, g_menu_pick_two, g_menu_pick_ch[2], g_menu_pick_split;
+int g_story_select_open; /* Select Player is open for a story mission (bots.c leaves it alone) */
+static int g_ss_active, g_ss_done; /* g_ss_done: back on the story's screen 0x57, don't open Select Player again */
+static uint8_t g_ss_save[0x3C * 4];
+static uint32_t g_ss_np, g_ss_mode, g_ss_base;
+static uint32_t g_ss_anim[3]; /* the story page's animation (+0x88 done, +0x90 frame, +0x98 number), for backing out */
+static int g_ss_split; /* keyboard + one controller: 1 the keyboard is player 1, 2 the controller (video.c) */
+
+static void ss_call(Ctx *c, uint32_t addr, uint32_t r3, uint32_t r4) {
+    static Ctx saved;
+    memcpy(&saved, c, offsetof(Ctx, spr));
+    c->r[3] = r3;
+    c->r[4] = r4;
+    rt_call(c, addr);
+    memcpy(c, &saved, offsetof(Ctx, spr));
+}
+
+static void ss_back_to_story(Ctx *c, uint32_t o, int screen) {
+    wr8(0x802995E0u + 0x1A, g_ss_np);
+    wr8(0x802995E0u + 0x10, g_ss_mode);
+    for (uint32_t k = 0; k < sizeof g_ss_save; k++) wr8(o + 0x2DC + k, g_ss_save[k]);
+    wr32(o + 0x20, g_ss_base + M2_STORY);
+    wr8(o + 0x50, (uint8_t)screen);
+    ss_call(c, g_ss_base + M2_PAGE, o, 7);
+    if (screen != 0x57) { /* back on the mission prompt: the page as it was, still shown */
+        wr32(o + 0x88, g_ss_anim[0]);
+        wr32(o + 0x90, g_ss_anim[1]);
+        wr32(o + 0x98, g_ss_anim[2]);
+    }
+    g_ss_active = g_story_select_open = 0;
+    g_ss_done = screen == 0x57;
+    video_menu_hint("");
+    if (!(screen == 0x57 && g_menu_pick_two)) video_set_keyboard_split(0);
+}
+
+static void story_select(Ctx *c, uint32_t o) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("SFA_STORY_SELECT") && atoi(getenv("SFA_STORY_SELECT")) == 0);
+    extern int g_netplay;
+    if (!on || g_netplay) return;
+    extern int g_coop_mode;
+    uint32_t upd = rd32(o + 0x20), scr = rd8(o + 0x50);
+    if (!g_ss_active && !g_coop_mode && !coop_forced()) return; /* Single Mode: no Select Player */
+    if (!g_ss_active) {
+        if (g_ss_done && scr != 0x57) g_ss_done = 0;
+        if (g_ss_done || scr != 0x57 || strcmp(rt_func_containing(upd), "m2:fn_6_FA40") != 0) return;
+        g_ss_base = upd - M2_STORY;
+        for (uint32_t k = 0; k < sizeof g_ss_save; k++) g_ss_save[k] = (uint8_t)rd8(o + 0x2DC + k);
+        g_ss_np = rd8(0x802995E0u + 0x1A);
+        g_ss_anim[0] = rd32(o + 0x88);
+        g_ss_anim[1] = rd32(o + 0x90);
+        g_ss_anim[2] = rd32(o + 0x98);
+        wr8(0x802995E0u + 0x1A, 2);
+        g_ss_mode = rd8(0x802995E0u + 0x10); /* the game mode: 2 = VS, which Select Player's pilot models need */
+        wr8(0x802995E0u + 0x10, 2);
+        /* VS mode's screen 0x2B (leaving stage select) sets up Select Player on the next update: the slots,
+         * screen 6, page 3 and its animation, once +0x88 says the page's animation has played */
+        wr32(o + 0x20, g_ss_base + M2_VS);
+        wr8(o + 0x50, 0x2B);
+        wr32(o + 0x88, 1);
+        g_ss_active = g_story_select_open = 1;
+        g_ss_split = 0;
+        g_menu_pick_valid = g_menu_pick_two = 0;
+        printf("[story-select] mission picked: Select Player opens\n");
+        fflush(stdout);
+        return;
+    }
+    if (strcmp(rt_func_containing(upd), "m2:fn_6_6918") != 0) { /* the menus moved on */
+        g_ss_active = g_story_select_open = 0;
+        video_menu_hint("");
+        video_set_keyboard_split(0);
+        return;
+    }
+    if (!g_ss_split) { /* keyboard + one controller: the first one to press A or START is player 1 */
+        int d = video_kbd_or_ctl_press();
+        if (d > 0) {
+            g_ss_split = d;
+            video_set_keyboard_split(d);
+        }
+    }
+    static int was_start;
+    int start = (video_port_buttons(0) & 0x1000) != 0, start_pressed = start && !was_start;
+    was_start = start;
+    if (scr == 7) {
+        int st0 = (int)rd32(o + 0x2DC), st1 = (int)rd32(o + 0x2DC + 0x3C);
+        int alone = st0 == 11 && st1 <= 1; /* player 1 ready, nobody on player 2 */
+        video_menu_hint(alone ? "START: play alone   -   Player 2: press A to join" : "");
+        if (alone && start_pressed) {
+            g_menu_pick_valid = 1;
+            g_menu_pick_two = 0;
+            g_menu_pick_split = 0;
+            g_menu_pick_ch[0] = (int)(int8_t)rd8(o + 0x2DC + 0x11);
+            g_menu_pick_ch[1] = 0;
+            printf("[story-select] START with player 1 alone: character %d -> one player\n", g_menu_pick_ch[0]);
+            fflush(stdout);
+            ss_back_to_story(c, o, 0x57);
+            return;
+        }
+    }
+    if (scr == 8) {
+        int st[2], ch[2];
+        for (uint32_t i = 0; i < 2; i++) {
+            st[i] = (int)rd32(o + 0x2DC + 0x3C * i);
+            ch[i] = (int)(int8_t)rd8(o + 0x2DC + 0x3C * i + 0x11);
+        }
+        g_menu_pick_valid = 1;
+        g_menu_pick_two = st[1] >= 8;
+        g_menu_pick_ch[0] = ch[0];
+        g_menu_pick_ch[1] = ch[1];
+        g_menu_pick_split = g_menu_pick_two ? g_ss_split : 0;
+        printf("[story-select] ready: player 1 step %d character %d, player 2 step %d character %d -> %s\n", st[0], ch[0],
+               st[1], ch[1], g_menu_pick_two ? "two players" : "one player");
+        fflush(stdout);
+        ss_back_to_story(c, o, 0x57);
+    } else if (scr == 0xA) {
+        printf("[story-select] backed out: to the mission prompt\n");
+        fflush(stdout);
+        ss_back_to_story(c, o, 0x4E);
+    }
+}
+
+/* ---- the title menu's CO-OP MODE row ----------------------------------------------------------------------
+ * The title menu (SINGLE MODE, VS. MODE, OPTIONS, BONUS GAME) is the game's: its cursor row is the menu object's
+ * byte +0x52 (0-3), and m2:fn_6_113E0 draws the row's highlight every frame with fn_800A1160: the green dot
+ * (0x10020088 at x 228, y 284 + 32 * row) and its bar (0x10020089/8A, 15 lower). A fifth row, CO-OP MODE, is
+ * drawn over the picture (video_frame_overlay2) under BONUS GAME. Down from BONUS GAME (or up from SINGLE MODE)
+ * chooses it: the game's cursor stays on BONUS GAME while the highlight is drawn 32 * (4 - row) lower, on our
+ * row. A on it starts Single Mode with g_coop_mode set (SINGLE MODE itself clears it): its story and mission
+ * games then open Select Player before each mission (story_select). PADRead calls coop_title_pads first. */
+int g_coop_mode;
+extern int g_netplay;
+static uint32_t g_menu_o;        /* the menu object (rt_hook_90C03D84) */
+static volatile uint64_t g_tm_seen; /* timebase when the title highlight was last drawn */
+static volatile int g_tm_sel;    /* CO-OP MODE is chosen */
+#define TM_SEEN_RECENTLY (g_tm_seen && rt_timebase() - g_tm_seen < 40500000ull / 8)
+
+void coop_title_pic(Ctx *c) {
+    uint32_t id = c->r[3];
+    if (id < 0x10020088u || id > 0x1002008Au || !g_menu_o || g_netplay) return;
+    uint32_t row = rd8(g_menu_o + 0x52), y = c->r[5], y0 = 284 + 32 * row;
+    if (row > 3 || y < y0 || y > y0 + 20) return;
+    if (id == 0x10020088u && c->r[4] != 228) return;
+    if (strcmp(rt_func_containing(c->lr), "m2:fn_6_113E0") != 0) return;
+    if (id == 0x10020088u) g_tm_seen = rt_timebase();
+    if (g_tm_sel) c->r[5] = y + 32 * (4 - row);
+}
+
+void vui_text_centered(const char *t, float cx, float y, float size, const float c[4], int bold);
+int vui_begin(void);
+void vui_end(int ww, int wh);
+void vui_rect(float x, float y, float w, float h, const float c[4]);
+void video_frame_overlay2(void (*fn)(int ww, int wh, float x, float y, float w, float h));
+
+static void title_row_draw(int ww, int wh, float x, float y, float w, float h) {
+    if (!TM_SEEN_RECENTLY) return;
+    if (!vui_begin()) return;
+    float sy = h / 448.0f;
+    static const float white[4] = {1, 1, 1, 1}, line[4] = {0.16f, 0.36f, 0.62f, 0.9f};
+    float ry = y + 424 * sy; /* the row's middle: 32 below BONUS GAME's */
+    vui_rect(x + 196 * w / 640, ry + 14 * sy, 248 * w / 640, 1.5f * sy, line);
+    float sz = 15.5f * sy;
+    vui_text_centered("CO-OP MODE", x + 320 * w / 640, ry - sz * 0.62f, sz, white, 0);
+    vui_end(ww, wh);
+}
+
+void coop_title_pads(uint32_t status) {
+    static int set_up;
+    if (!set_up) { set_up = 1; video_frame_overlay2(title_row_draw); }
+    if (g_netplay || !g_menu_o) return;
+    static uint32_t prev, hold;
+    { /* SFA_TITLE_KEYS=d,d,u,a (testing): pressed on the title menu, one per 0.6 s from 1 s after it shows */
+        static const char *tk = (const char *)-1;
+        static uint64_t since;
+        static int done_n;
+        if (tk == (const char *)-1) tk = getenv("SFA_TITLE_KEYS");
+        if (tk && TM_SEEN_RECENTLY) {
+            uint64_t now = rt_timebase();
+            if (!since) since = now;
+            int step = (int)((now - since) / 24300000ull) - 1, hold_frame = (int)((now - since) % 24300000ull) < 6000000;
+            if (step >= 0 && hold_frame && step < (int)strlen(tk) / 2 + 1) {
+                char k = tk[step * 2];
+                uint16_t add = k == 'd' ? 0x4 : k == 'u' ? 0x8 : k == 'a' ? 0x100 : 0;
+                wr16(status, (uint16_t)(rd16(status) | add));
+                if (add && step + 1 > done_n) { done_n = step + 1; printf("[coop] (test) title key %c\n", k); fflush(stdout); }
+            }
+        } else if (tk && !TM_SEEN_RECENTLY) since = 0;
+    }
+    uint32_t b = rd16(status), raw = b & 0x110Cu;
+    int8_t sy = (int8_t)rd8(status + 3);
+    if (sy < -60) raw |= 0x4;
+    if (sy > 60) raw |= 0x8;
+    uint32_t edge = raw & ~prev, strip = 0;
+    if (!TM_SEEN_RECENTLY) {
+        g_tm_sel = 0;
+    } else {
+        uint32_t row = rd8(g_menu_o + 0x52);
+        if (!g_tm_sel) {
+            if ((row == 3 && (edge & 0x4)) || (row == 0 && (edge & 0x8))) {
+                g_tm_sel = 1;
+                wr8(g_menu_o + 0x52, 3);
+                hold |= edge & 0xC;
+            } else if (edge & (0x100 | 0x1000)) {
+                g_coop_mode = 0; /* SINGLE MODE (or another row): one player, as before */
+            }
+        } else if (edge & 0x8) { /* up: back to BONUS GAME */
+            g_tm_sel = 0;
+            hold |= 0x8;
+        } else if (edge & 0x4) { /* down: round to SINGLE MODE */
+            g_tm_sel = 0;
+            wr8(g_menu_o + 0x52, 0);
+            hold |= 0x4;
+        } else if (edge & (0x100 | 0x1000)) { /* CO-OP MODE: Single Mode, with co-op on */
+            g_coop_mode = 1;
+            g_tm_sel = 0;
+            wr8(g_menu_o + 0x52, 0);
+            printf("[coop] CO-OP MODE chosen on the title menu\n");
+            fflush(stdout);
+        }
+    }
+    prev = raw;
+    hold &= raw;
+    strip = hold;
+    if (strip) {
+        wr16(status, (uint16_t)(rd16(status) & ~strip));
+        if (strip & 0xC) wr8(status + 3, 0);
+    }
+}
+
+/* m2:fn_6_3D84(menu object): the menus' draw, once a frame: story_select above. With SFA_MENU_TRACE=1 (testing) it logs the
+ * object's fields when they change: +0x20 the screen's update function, +0x50 the screen, +0x143 the page. */
+void rt_hook_90C03D84(Ctx *c) {
+    uint32_t o = c->r[3];
+    g_menu_o = o;
+    story_select(c, o);
+    static int on = -1;
+    if (on < 0) on = getenv("SFA_MENU_TRACE") != NULL;
+    if (!on) return;
+    static uint32_t lo, l20, l50, l143, l24;
+    uint32_t a = rd32(o + 0x20), b = rd8(o + 0x50), d = rd8(o + 0x143), e = rd32(o + 0x24);
+    if (o != lo || a != l20 || b != l50 || d != l143 || e != l24) {
+        printf("[menu] %.1f s: obj %08X update %08X (%s) screen %02X page %02X +24 %08X\n", rt_timebase() / 40500000.0, o, a, rt_func_containing(a), b, d, e);
+        fflush(stdout);
+        lo = o; l20 = a; l50 = b; l143 = d; l24 = e;
+    }
 }

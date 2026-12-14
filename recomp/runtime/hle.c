@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include "funcs.h"
 #include "runtime.h"
 #include "gx.h"
@@ -283,6 +284,7 @@ HLE(PADRead) {
         }
     }
     { extern void online_pads(uint32_t status); online_pads(status); } /* online.c: the menu's Online row */
+    { extern void coop_title_pads(uint32_t status); coop_title_pads(status); } /* coop.c: the title menu's CO-OP MODE row */
     netplay_test_pads(status);
     { extern void netplay_pads(uint32_t status); netplay_pads(status); } /* netplay.c: the players' inputs */
     netplay_test_after();
@@ -469,6 +471,7 @@ int g_story_char2 = -1;                       /* story co-op: player 2's, when n
 static int g_pick_mission = -1, g_pick_char;  /* the mission picked for and its character */
 static int g_pick_char2;                      /* story co-op: player 2's character */
 static int g_pick_choice = -1, g_pick_choice2 = -1; /* the pickers' entries (4 = Random), remembered */
+static int g_pick_players;                    /* story co-op: the last "How many players?" answer (1 = two) */
 
 static void pick_choice_load(void) {
     FILE *f = fopen("user/story_pilot.cfg", "r");
@@ -476,6 +479,7 @@ static void pick_choice_load(void) {
     if (f) {
         if (fscanf(f, "choice=%d", &v) != 1) v = 0;
         if (fscanf(f, " choice2=%d", &v2) != 1) v2 = 0;
+        if (fscanf(f, " players=%d", &g_pick_players) != 1) g_pick_players = 0;
         fclose(f);
     }
     g_pick_choice = v >= 0 && v <= 4 ? v : 0;
@@ -483,7 +487,7 @@ static void pick_choice_load(void) {
 }
 static void pick_choice_save(void) {
     FILE *f = fopen("user/story_pilot.cfg", "w");
-    if (f) { fprintf(f, "choice=%d\nchoice2=%d\n", g_pick_choice, g_pick_choice2); fclose(f); }
+    if (f) { fprintf(f, "choice=%d\nchoice2=%d\nplayers=%d\n", g_pick_choice, g_pick_choice2, g_pick_players); fclose(f); }
 }
 
 /* whether a story mission has a part played on foot (any stage of it whose +4 field is 0) */
@@ -513,29 +517,60 @@ void rt_hook_8005F470(Ctx *c) {
     int story = stage < 0x20 && mission <= 9 && rd8(0x802A2C9Du) == 0;
     if (!story) { fflush(stdout); return; }
 
-    extern int coop_enabled(void);
-    int coop = coop_enabled();
+    extern int coop_enabled(void), coop_forced(void);
+    extern void coop_set_players(int two);
+    /* Before a mission's first part (also on a retry) the story lobby (video_story_lobby) shows a panel per
+     * player: player 2 joins there with A (story co-op), each player picks a pilot for the parts on foot, and
+     * both ready up. Mission 3 is on rails and stays one player (coop.c). Netplay and SFA_NO_PILOT_PICKER
+     * (testing) skip it: one player, as Fox; SFA_COOP=1 (testing) has player 2 joined already. */
     int ch = 0, ch2 = 0;
     const char *sc = getenv("SFA_STORY_CHAR"), *sc2 = getenv("SFA_COOP_CHAR");
-    if (sc) ch = atoi(sc);
-    if (sc2) ch2 = atoi(sc2);
-    if ((!sc || (coop && !sc2)) && !getenv("SFA_NO_PILOT_PICKER") && !g_netplay) { /* (netplay: the picker would wait on one player alone) */
-        if (part == 1 || mission != (uint32_t)g_pick_mission) { /* a mission's first part (also on a retry) */
-            g_pick_char = g_pick_char2 = 0;
+    if (part == 1 || mission != (uint32_t)g_pick_mission) {
+        int two = 0;
+        g_pick_char = g_pick_char2 = 0;
+        video_set_keyboard_split(0);
+        extern int g_menu_pick_valid, g_menu_pick_two, g_menu_pick_ch[2], g_menu_pick_split; extern int g_coop_mode;
+        if (g_menu_pick_valid) { /* chosen on the game's Select Player screen (coop.c story_select) */
+            g_menu_pick_valid = 0;
+            two = g_menu_pick_two && mission != 2;
+            if (two && g_menu_pick_split) video_set_keyboard_split(g_menu_pick_split); /* keyboard + one controller */
+            if (g_menu_pick_two && mission == 2) video_toast("Mission 3 is for one player: player 2 joins again from Mission 4");
+            if (mission_on_foot((int)mission)) {
+                g_pick_char = g_menu_pick_ch[0] >= 0 && g_menu_pick_ch[0] <= 3 ? g_menu_pick_ch[0] : 0;
+                if (two) g_pick_char2 = g_menu_pick_ch[1] >= 0 && g_menu_pick_ch[1] <= 3 ? g_menu_pick_ch[1] : 0;
+            }
+            printf("[stage] from Select Player: mission %d, pilot %d%s", (int)mission + 1, g_pick_char, two ? ", player 2: " : "");
+            if (two) printf("%d", g_pick_char2);
+            printf("\n");
+        } else if (!g_netplay && !getenv("SFA_NO_PILOT_PICKER") && !g_coop_mode && !coop_forced()) {
+            /* Single Mode (not the title menu's CO-OP MODE): one player, the pilot picker for parts on foot */
             if (mission_on_foot((int)mission)) {
                 if (g_pick_choice < 0) pick_choice_load();
-                if (!sc) g_pick_char = video_pick_pilot_for((int)mission + 1, &g_pick_choice, coop ? 1 : 0);
-                if (coop && !sc2 && mission != 2) g_pick_char2 = /* (Mission 3 stays one player: coop.c) */ video_pick_pilot_for((int)mission + 1, &g_pick_choice2, 2);
+                g_pick_char = video_pick_pilot_for((int)mission + 1, &g_pick_choice, 0);
                 pick_choice_save();
-                printf("[stage] pilot for mission %d: %d (entry %d)", (int)mission + 1, g_pick_char, g_pick_choice);
-                if (coop) printf(", player 2: %d (entry %d)", g_pick_char2, g_pick_choice2);
-                printf("\n");
+                printf("[stage] pilot for mission %d: %d (entry %d)\n", (int)mission + 1, g_pick_char, g_pick_choice);
             }
-            g_pick_mission = (int)mission;
+        } else if (!g_netplay && !getenv("SFA_NO_PILOT_PICKER")) {
+            int on_foot = mission_on_foot((int)mission);
+            int open = mission == 2 ? 0 : coop_forced() ? 2 : 1;
+            if (g_pick_choice < 0) pick_choice_load();
+            two = video_story_lobby((int)mission + 1, on_foot, open, &g_pick_choice, &g_pick_choice2);
+            g_pick_players = two;
+            pick_choice_save();
+            if (on_foot) {
+                g_pick_char = g_pick_choice == 4 ? (int)(clock() % 4) : g_pick_choice;
+                if (two) g_pick_char2 = g_pick_choice2 == 4 ? (int)((clock() / 3 + 1) % 4) : g_pick_choice2;
+            }
+            printf("[stage] pilot for mission %d: %d (entry %d)", (int)mission + 1, g_pick_char, g_pick_choice);
+            if (two) printf(", player 2: %d (entry %d)", g_pick_char2, g_pick_choice2);
+            printf("\n");
         }
-        if (!sc) ch = g_pick_char;
-        if (!sc2) ch2 = g_pick_char2;
+        if (!coop_forced()) coop_set_players(two);
+        g_pick_mission = (int)mission;
     }
+    int coop = coop_enabled();
+    ch = sc ? atoi(sc) : g_pick_char;
+    ch2 = sc2 ? atoi(sc2) : g_pick_char2;
     int wing = rd16(0x80223564u + stage * 0x14) == 2, m3 = mission == 2;
     /* player 2 (story co-op, on-foot parts; not Mission 3, whose player is a stage object of its own) */
     if (coop && ch2 >= 1 && ch2 <= 3 && !wing && !m3) {
@@ -792,12 +827,17 @@ void rt_hook_8003AEB0(Ctx *c) {
     static int backed_off;
     uint64_t now = rt_timebase();
     uint32_t cur_stage = rd8(0x802A2B60u + 0x13C);
-    if (cur_stage != stage) { /* a new stage: start with a short wait; its own rate is 60 until it sets another */
+    static uint32_t last_state;
+    int launched = g_game_state == 7 && last_state != 7; /* the menus start a stage (Mission 1 is stage 0, as at boot) */
+    last_state = g_game_state;
+    if (cur_stage != stage || launched) { /* a new stage: start with a short wait; its own rate is 60 until it sets another */
         stage = cur_stage;
         wait_secs = 20;
         native = 60;
     }
-    if (rate != 60) native = rate; /* the game asked for another rate since the last frame */
+    /* the game asked for another rate since the last frame; not an in-engine cutscene's (state 9): Mission 1's
+     * intro set 30 and its flight, which the game runs at 60, could then be dropped to 30 */
+    if (rate != 60 && g_game_state != 9) native = rate;
     if (backed_off) {
         if (now < retry_at) return; /* the game's own rate */
         backed_off = 0;

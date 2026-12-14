@@ -125,6 +125,12 @@ void video_start(int dump_frames);
  * highlighted entry in (4 = Random) and the confirmed one out. */
 int video_pick_pilot(int mission, int *choice);
 int video_pick_pilot_for(int mission, int *choice, int player); /* story co-op: player 1 or 2 picks on their controller */
+int video_story_lobby(int mission, int on_foot, int coop, int *choice1, int *choice2); /* before a story mission: join, pilots, ready */
+void video_set_keyboard_split(int on); /* keyboard + one controller as two players: 1 keyboard is player 1, 2 the controller is */
+void video_menu_hint(const char *msg); /* a line of help over the picture while not empty */
+int video_port_buttons(int port);
+int video_kbd_or_ctl_press(void); /* keyboard + one controller: 1 the keyboard holds A/START, 2 the controller */
+int video_pad_connected(int port);
 extern int g_widescreen;
 extern int g_tex_upscale; /* automatic texture upscaling: 0/1 off, 2 or 4 (xBR, texscale.c) */ /* 16:9: wider 3D views, shown 4/3 as wide (gx.c, video.c) */
 void video_set_msaa(int samples); /* anti-aliasing: 0 off, 2, 4 or 8 samples; before video_start */

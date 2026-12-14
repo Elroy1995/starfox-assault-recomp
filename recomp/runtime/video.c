@@ -185,6 +185,15 @@ static void poll_controller(int slot) {
         if (p.trigger_r > 200) p.buttons |= 0x20;
         p.connected = 1;
     }
+    static int fake0 = -1; /* SFA_FAKE_CTL0=1 (testing): a controller with nothing pressed on port 1; =2: it taps A
+                            * every 3 s (joins and readies in the story lobby) */
+    if (fake0 < 0) fake0 = getenv("SFA_FAKE_CTL0") ? atoi(getenv("SFA_FAKE_CTL0")) : 0;
+    if (slot == 0 && fake0) {
+        p.connected = 1;
+        if (fake0 == 2 && (SDL_GetTicks() + 1500) % 3000 < 150) p.buttons |= 0x100;
+        extern volatile int g_kbd_split_now; /* =3: the same, but only once the keyboard is player 1 (story co-op test) */
+        if (fake0 == 3 && g_kbd_split_now == 1 && (SDL_GetTicks() + 750) % 3000 < 150) p.buttons |= 0x100;
+    }
     SDL_LockMutex(g_pad_lock);
     g_ctl[slot] = p;
     SDL_UnlockMutex(g_pad_lock);
@@ -319,6 +328,11 @@ static void poll_keyboard(void) {
     SDL_UnlockMutex(g_pad_lock);
 }
 
+/* Story co-op with the keyboard and one controller (video_set_keyboard_split): normally both are player 1's;
+ * 1: the keyboard alone is player 1 and the controller player 2; 2: the other way round. */
+static volatile int g_kbd_split;
+volatile int g_kbd_split_now; /* the same, for the test switch in poll_controller */
+
 static void get_pad(int port, PadState *out) {
     memset(out, 0, sizeof *out);
     if (port < 0 || port >= NPADS) return;
@@ -326,6 +340,8 @@ static void get_pad(int port, PadState *out) {
         if (g_pad_lock) {
             SDL_LockMutex(g_pad_lock);
             *out = g_ctl[port];
+            if (port == 1 && g_kbd_split == 1 && !out->connected) *out = g_ctl[0];
+            if (port == 1 && g_kbd_split == 2 && !out->connected) { *out = g_kbd; out->connected = 1; }
             SDL_UnlockMutex(g_pad_lock);
         }
         /* SFA_FAKE_PADS=N[:S] (testing): ports 2..N act as connected controllers; in menus they tap A
@@ -386,6 +402,8 @@ static void get_pad(int port, PadState *out) {
     if (g_pad_lock) {
         SDL_LockMutex(g_pad_lock);
         PadState a = g_kbd, b = g_ctl[0];
+        if (g_kbd_split == 1) memset(&b, 0, sizeof b);
+        if (g_kbd_split == 2) memset(&a, 0, sizeof a);
         SDL_UnlockMutex(g_pad_lock);
         out->buttons = a.buttons | b.buttons;
         out->stick_x = b.stick_x ? b.stick_x : a.stick_x;
@@ -439,7 +457,7 @@ void video_get_pad(int port, PadState *out) {
     int real = port == 0;
     if (port > 0 && port < NPADS && g_pad_lock) {
         SDL_LockMutex(g_pad_lock);
-        real = g_ctl[port].connected;
+        real = g_ctl[port].connected || (port == 1 && g_kbd_split && (g_kbd_split == 2 || g_ctl[0].connected));
         SDL_UnlockMutex(g_pad_lock);
     }
     if (real) bots_human_input(port, out, SDL_GetTicks());
@@ -1236,6 +1254,7 @@ static void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
 }
 
 static void draw_toast(int ww, int wh);
+static void draw_hint(int ww, int wh, int dy, int dh);
 static void ui_flush(int ww, int wh);
 static void frame_overlay(int ww, int wh, int dx, int dy, int dw, int dh);
 static void render(GxFrame *f) {
@@ -1337,6 +1356,7 @@ static void render(GxFrame *f) {
 
     frame_overlay(ww, wh, dx, dy, dw, dh);
     draw_toast(ww, wh);
+    draw_hint(ww, wh, dy, dh);
     if (g_dump) {
         static uint8_t *pix;
         static int n;
@@ -1430,6 +1450,9 @@ const uint8_t *font_widths(void);
 static const char *const k_pilots[5] = {"Fox", "Falco", "Slippy", "Krystal", "Random"};
 static volatile int g_pick_active, g_pick_sel, g_pick_mission, g_pick_player; /* (player: 0 one player, 1-2 co-op) */
 static char g_pick_note[64]; /* under the choices once confirmed (which pilot Random gave) */
+static const char *const *volatile g_pick_items = k_pilots;
+static volatile int g_pick_n = 5;
+static const char *volatile g_pick_head, *volatile g_pick_foot;
 
 static GLuint g_ui_prog, g_ui_vao, g_ui_vbo, g_ui_font;
 static GLint g_ui_u_screen;
@@ -1532,8 +1555,82 @@ static void ui_text_centered(const char *s, float cx, float y, float size, const
     ui_text(s, cx - ui_text_w(s, size) / 2, y, size, c, bold);
 }
 
+/* The story lobby (video_story_lobby): a panel per player, where player 2 joins, each player picks a pilot
+ * (missions with parts on foot) and readies up. Written by the game thread, drawn by the render thread. */
+static volatile int g_lobby_active;
+static struct {
+    int mission, on_foot;
+    int joined[2], ready[2], sel[2];
+    int p2_open;         /* player 2 can join (a device for them, and not Mission 3) */
+    int countdown;       /* ms left before the start, or -1 */
+    char dev[2][48];     /* each panel's input, e.g. "Keyboard" */
+    char hint[2][48];    /* how to join or what's missing */
+} g_lb;
+
+static void draw_lobby(int ww, int wh) {
+    ui_setup();
+    if (g_ui_ready != 1) return;
+    g_ui_nrects = g_ui_ntext = 0;
+    float s = wh / 720.0f, cx = ww / 2.0f;
+    if (ww / 1280.0f < s) s = ww / 1280.0f;
+    static const float dim[4] = {0, 0, 0, 0.6f}, panel[4] = {0.055f, 0.08f, 0.15f, 0.94f},
+                       card[4] = {0.11f, 0.15f, 0.26f, 1}, card2[4] = {0.08f, 0.11f, 0.2f, 1},
+                       accent[4] = {0.25f, 0.47f, 1.0f, 1}, green[4] = {0.18f, 0.68f, 0.38f, 1},
+                       white[4] = {0.94f, 0.96f, 1, 1}, muted[4] = {0.62f, 0.68f, 0.82f, 1},
+                       faint[4] = {0.45f, 0.5f, 0.62f, 1};
+    ui_rect(0, 0, (float)ww, (float)wh, dim);
+    float pw = 1100 * s, ph = 470 * s, px = cx - pw / 2, py = wh / 2.0f - ph / 2;
+    ui_rect(px, py, pw, ph, panel);
+    ui_rect(px, py, pw, 4 * s, accent);
+    char t[64];
+    snprintf(t, sizeof t, "MISSION %d", g_lb.mission);
+    ui_text_centered(t, cx, py + 26 * s, 18 * s, muted, 0);
+    ui_text_centered(g_lb.on_foot ? "Choose your pilots" : "Get ready", cx, py + 52 * s, 40 * s, white, 1);
+    float cw = 500 * s, ch = 250 * s, cy = py + 124 * s;
+    for (int i = 0; i < 2; i++) {
+        float x = i == 0 ? cx - 20 * s - cw : cx + 20 * s, mx = x + cw / 2;
+        int joined = g_lb.joined[i], ready = g_lb.ready[i];
+        ui_rect(x, cy, cw, ch, joined ? card : card2);
+        if (ready) ui_rect(x, cy, cw, 4 * s, green);
+        snprintf(t, sizeof t, "PLAYER %d", i + 1);
+        ui_text_centered(t, mx, cy + 16 * s, 22 * s, joined ? white : muted, 1);
+        ui_text_centered(g_lb.dev[i], mx, cy + 46 * s, 15 * s, faint, 0);
+        if (joined) {
+            if (g_lb.on_foot) {
+                const char *name = k_pilots[g_lb.sel[i] >= 0 && g_lb.sel[i] < 5 ? g_lb.sel[i] : 0];
+                ui_rect(x + 40 * s, cy + 82 * s, cw - 80 * s, 80 * s, ready ? card2 : accent);
+                ui_text_centered(name, mx, cy + 104 * s, 34 * s, white, 1);
+                if (!ready) {
+                    ui_text("<", x + 58 * s, cy + 104 * s, 34 * s, white, 1);
+                    ui_text(">", x + cw - 58 * s - ui_text_w(">", 34 * s), cy + 104 * s, 34 * s, white, 1);
+                }
+            } else {
+                ui_text_centered("Arwing", mx, cy + 100 * s, 34 * s, white, 1);
+                ui_text_centered("Every pilot flies as Fox here", mx, cy + 142 * s, 15 * s, faint, 0);
+            }
+            if (ready) {
+                ui_rect(x + 150 * s, cy + 184 * s, cw - 300 * s, 46 * s, green);
+                ui_text_centered("READY", mx, cy + 194 * s, 26 * s, white, 1);
+            } else ui_text_centered("Press A to ready up", mx, cy + 196 * s, 20 * s, muted, 0);
+        } else if (g_lb.p2_open) {
+            ui_text_centered("Press A to join", mx, cy + 100 * s, 32 * s, white, 1);
+            ui_text_centered(g_lb.hint[i], mx, cy + 150 * s, 15 * s, faint, 0);
+        } else ui_text_centered(g_lb.hint[i], mx, cy + 110 * s, 18 * s, faint, 0);
+    }
+    if (g_lb.countdown >= 0) {
+        snprintf(t, sizeof t, "Starting in %d...", (g_lb.countdown + 999) / 1000);
+        ui_text_centered(t, cx, py + ph - 72 * s, 24 * s, white, 1);
+    } else
+        ui_text_centered(g_lb.on_foot ? "Left / Right  pilot        A  ready        B  back        START  go"
+                                      : "A  ready        B  back        START  go", cx, py + ph - 70 * s, 18 * s, faint, 0);
+    ui_text_centered("Keyboard: Space = A, Backspace = B, Enter = START.  Arwing flights and most cutscenes stay as Fox.",
+                     cx, py + ph - 34 * s, 14 * s, faint, 0);
+    ui_flush(ww, wh);
+}
+
 /* the picker over the frame already in the default framebuffer (ww x wh pixels) */
 static void draw_picker(int ww, int wh) {
+    if (g_lobby_active) { draw_lobby(ww, wh); return; }
     ui_setup();
     if (g_ui_ready != 1) return;
     g_ui_nrects = g_ui_ntext = 0;
@@ -1550,20 +1647,25 @@ static void draw_picker(int ww, int wh) {
     char title[48];
     snprintf(title, sizeof title, "MISSION %d", g_pick_mission);
     ui_text_centered(title, cx, py + 26 * s, 18 * s, muted, 0);
-    ui_text_centered(g_pick_player == 1 ? "Player 1: choose your pilot" : g_pick_player == 2 ? "Player 2: choose your pilot"
-                                                                                : "Choose your pilot",
+    ui_text_centered(g_pick_head ? g_pick_head
+                     : g_pick_player == 1 ? "Player 1: choose your pilot"
+                     : g_pick_player == 2 ? "Player 2: choose your pilot"
+                                          : "Choose your pilot",
                      cx, py + 52 * s, 40 * s, white, 1);
-    float bw = 168 * s, bh = 96 * s, gap = 18 * s, bx = cx - (5 * bw + 4 * gap) / 2, by = py + 124 * s;
-    for (int i = 0; i < 5; i++) {
+    int n = g_pick_n;
+    float bw = 168 * s, bh = 96 * s, gap = 18 * s, bx = cx - (n * bw + (n - 1) * gap) / 2,
+          by = py + 124 * s;
+    for (int i = 0; i < n; i++) {
         float x = bx + i * (bw + gap);
         int on = i == g_pick_sel;
         if (on) ui_rect(x - 3 * s, by - 3 * s, bw + 6 * s, bh + 6 * s, edge);
         ui_rect(x, by, bw, bh, on ? accent : card);
-        ui_text_centered(k_pilots[i], x + bw / 2, by + bh / 2 - 15 * s, 30 * s, on ? white : muted, on);
+        ui_text_centered(g_pick_items[i], x + bw / 2, by + bh / 2 - 15 * s, 30 * s, on ? white : muted, on);
     }
     if (g_pick_note[0]) ui_text_centered(g_pick_note, cx, by + bh + 34 * s, 24 * s, white, 1);
     else ui_text_centered("Left / Right  choose        A / START  confirm", cx, by + bh + 38 * s, 18 * s, faint, 0);
-    ui_text_centered("For the parts on foot. Arwing flights and most cutscenes stay as Fox.", cx, py + ph - 34 * s, 15 * s, faint, 0);
+    ui_text_centered(g_pick_foot ? g_pick_foot : "For the parts on foot. Arwing flights and most cutscenes stay as Fox.", cx,
+                     py + ph - 34 * s, 15 * s, faint, 0);
     ui_flush(ww, wh);
 }
 
@@ -1615,6 +1717,23 @@ static void draw_toast(int ww, int wh) {
     ui_flush(ww, wh);
 }
 
+/* A line of help low over the game's picture while msg isn't empty (story co-op's Select Player, coop.c). */
+static char g_hint[160];
+void video_menu_hint(const char *msg) { snprintf(g_hint, sizeof g_hint, "%s", msg ? msg : ""); }
+static void draw_hint(int ww, int wh, int dy, int dh) {
+    if (!g_hint[0]) return;
+    ui_setup();
+    if (g_ui_ready != 1) return;
+    g_ui_nrects = g_ui_ntext = 0;
+    float s = dh / 720.0f, size = 26 * s, w = ui_text_w(g_hint, size) + 44 * s, h = size + 24 * s;
+    static const float bg[4] = {0.04f, 0.06f, 0.12f, 0.9f}, bar[4] = {0.3f, 0.8f, 0.4f, 1}, fg[4] = {0.95f, 0.96f, 1, 1};
+    float x = (ww - w) / 2, y = dy + dh * 0.79f;
+    ui_rect(x, y, w, h, bg);
+    ui_rect(x, y, 5 * s, h, bar);
+    ui_text(g_hint, x + 24 * s, y + 12 * s, size, fg, 0);
+    ui_flush(ww, wh);
+}
+
 /* ---- overlays for the rest of the runtime (online.c) ---------------------------------------------------------
  * A modal overlay (the game thread waits, like for the picker): video_overlay_show(fn) shows the last frame with
  * fn(ww, wh) drawing over it until video_overlay_show(NULL). A frame overlay: fn(ww, wh, x, y, w, h) runs after
@@ -1624,6 +1743,9 @@ static void (*volatile g_overlay_fn)(int ww, int wh);
 static void (*volatile g_frame_overlay_fn)(int ww, int wh, float x, float y, float w, float h);
 void video_overlay_show(void (*fn)(int ww, int wh)) { g_overlay_fn = fn; }
 void video_frame_overlay(void (*fn)(int ww, int wh, float x, float y, float w, float h)) { g_frame_overlay_fn = fn; }
+/* a second one, for coop.c (the first is online.c's) */
+static void (*volatile g_frame_overlay_fn2)(int ww, int wh, float x, float y, float w, float h);
+void video_frame_overlay2(void (*fn)(int ww, int wh, float x, float y, float w, float h)) { g_frame_overlay_fn2 = fn; }
 int vui_begin(void) {
     ui_setup();
     g_ui_nrects = g_ui_ntext = 0;
@@ -1650,6 +1772,11 @@ static void dump_window(const char *name, int ww, int wh) {
 }
 
 static void frame_overlay(int ww, int wh, int dx, int dy, int dw, int dh) {
+    if (g_frame_overlay_fn2) {
+        g_ui_nrects = g_ui_ntext = 0;
+        g_frame_overlay_fn2(ww, wh, (float)dx, (float)dy, (float)dw, (float)dh);
+        if (g_dump && (g_ui_nrects || g_ui_ntext)) dump_window("window", ww, wh);
+    }
     if (!g_frame_overlay_fn) return;
     g_ui_nrects = g_ui_ntext = 0;
     g_frame_overlay_fn(ww, wh, (float)dx, (float)dy, (float)dw, (float)dh); /* draws with vui_end if it draws */
@@ -1703,26 +1830,74 @@ static void present_picker(void) {
  * entry (4 = Random) and the confirmed one on return. */
 int video_pick_pilot(int mission, int *choice) { return video_pick_pilot_for(mission, choice, 0); }
 
-/* The same for one player of story co-op (player 1 or 2, on that controller); player 0: no co-op. */
-int video_pick_pilot_for(int mission, int *choice, int player) {
-    g_pick_mission = mission;
-    g_pick_player = player;
-    g_pick_sel = *choice >= 0 && *choice < 5 ? *choice : 0;
-    g_pick_note[0] = 0;
-    g_pick_active = 1;
+/* shows the entries until the controller on port confirms one, and returns it */
+static int pick_loop(int port) {
     Uint32 start = SDL_GetTicks();
-    int last_dir = 0, released = 0;
+    int last_dir = 0, released = 0, n = g_pick_n;
+    g_pick_active = 1;
     while (!g_quit) {
         PadState p;
-        get_pad(player == 2 ? 1 : 0, &p);
+        get_pad(port, &p);
         int dir = (p.buttons & 0x1) || p.stick_x < -60 ? -1 : (p.buttons & 0x2) || p.stick_x > 60 ? 1 : 0;
-        if (dir && dir != last_dir) g_pick_sel = (g_pick_sel + dir + 5) % 5;
+        if (dir && dir != last_dir) g_pick_sel = (g_pick_sel + dir + n) % n;
         last_dir = dir;
         int confirm = (p.buttons & 0x1100) != 0; /* A or START */
         if (!confirm) released = 1; /* a press still held from the menus doesn't count */
         else if (released && SDL_GetTicks() - start > 400) break;
         SDL_Delay(16);
     }
+    return g_pick_sel;
+}
+
+void video_set_keyboard_split(int on) {
+    if (on != g_kbd_split)
+        printf("[video] %s\n", on == 1 ? "keyboard is player 1, the controller player 2"
+                               : on == 2 ? "the controller is player 1, the keyboard player 2"
+                                         : "keyboard and controller are player 1");
+    fflush(stdout);
+    g_kbd_split = g_kbd_split_now = on;
+}
+
+/* The buttons port (0-3) holds now, as the game would read them (scripted keys included, bots not). */
+int video_port_buttons(int port) {
+    PadState p;
+    get_pad(port, &p);
+    return p.buttons;
+}
+
+/* Story co-op's Select Player (coop.c) with the keyboard and one controller (no second one): which of the two
+ * holds A or START now: 1 the keyboard, 2 the controller, 0 neither or both. -1: not that setup (or the two are
+ * already split). */
+int video_kbd_or_ctl_press(void) {
+    if (!g_pad_lock || g_kbd_split) return -1;
+    SDL_LockMutex(g_pad_lock);
+    int ctl0 = g_ctl[0].connected, ctl1 = g_ctl[1].connected;
+    SDL_UnlockMutex(g_pad_lock);
+    PadState k, c;
+    get_pad(1, &c);
+    if (!ctl0 || ctl1 || c.connected) return -1; /* port 2 has its own controller (or a fake one) */
+    g_kbd_split = 1; /* to read them apart: port 1 = the keyboard (and scripted keys), port 2 = the controller */
+    get_pad(0, &k);
+    get_pad(1, &c);
+    g_kbd_split = 0;
+    int kb = (k.buttons & 0x1100) != 0, cb = (c.buttons & 0x1100) != 0;
+    return kb && !cb ? 1 : cb && !kb ? 2 : 0;
+}
+
+/* whether a controller is on port (0-3); port 0 always is (keyboard) */
+int video_pad_connected(int port) {
+    PadState p;
+    get_pad(port, &p);
+    return p.connected;
+}
+
+/* The same for one player of story co-op (player 1 or 2, on that controller); player 0: no co-op. */
+int video_pick_pilot_for(int mission, int *choice, int player) {
+    g_pick_mission = mission;
+    g_pick_player = player;
+    g_pick_sel = *choice >= 0 && *choice < 5 ? *choice : 0;
+    g_pick_note[0] = 0;
+    pick_loop(player == 2 ? 1 : 0);
     int sel = g_pick_sel, ch = sel;
     if (sel == 4) {
         ch = (int)(SDL_GetPerformanceCounter() % 4);
@@ -1732,6 +1907,130 @@ int video_pick_pilot_for(int mission, int *choice, int player) {
     g_pick_active = 0;
     *choice = sel;
     return ch;
+}
+
+/* The story lobby before a mission (hle.c). Player 1 is the keyboard and the first controller together, player 2
+ * the second controller, who presses A to join. With the keyboard and only one controller, whichever of the two
+ * player 1 uses first is theirs and the other one can join as player 2. Each player picks a pilot (on_foot: the
+ * mission has parts on foot; entries 0-4 as in k_pilots, 4 Random) and readies up; once every player who joined
+ * is ready the mission starts (alone: after 3 s, in which player 2 can still join, or at once on START). coop: 0 one player only (no join), 1 player 2 may join, 2 player 2 has joined already (testing).
+ * Returns 1 for two players, and sets the keyboard split to match. */
+int video_story_lobby(int mission, int on_foot, int coop, int *choice1, int *choice2) {
+    memset(&g_lb, 0, sizeof g_lb);
+    g_lb.mission = mission;
+    g_lb.on_foot = on_foot;
+    g_lb.sel[0] = *choice1 >= 0 && *choice1 < 5 ? *choice1 : 0;
+    g_lb.sel[1] = *choice2 >= 0 && *choice2 < 5 ? *choice2 : 0;
+    g_lb.joined[0] = 1;
+    g_lb.joined[1] = coop == 2;
+    g_lb.countdown = -1;
+    video_set_keyboard_split(0);
+    enum { BTN_A = 0x100, BTN_B = 0x200, BTN_START = 0x1000 };
+    int p1dev = -1;            /* keyboard + one controller: 0 the keyboard is player 1's, 1 the controller, -1 not yet */
+    int prev[2] = {0, 0}, prevdir[2] = {0, 0}, armed[2] = {0, 0};
+    Uint32 start = SDL_GetTicks(), last = start;
+    int done = 0;
+    g_lobby_active = 1;
+    g_pick_active = 1;
+    while (!g_quit && !done) {
+        Uint32 now = SDL_GetTicks();
+        int dt = (int)(now - last);
+        last = now;
+        int ctl0 = 0, ctl1 = 0;
+        if (g_pad_lock) {
+            SDL_LockMutex(g_pad_lock);
+            ctl0 = g_ctl[0].connected;
+            ctl1 = g_ctl[1].connected;
+            SDL_UnlockMutex(g_pad_lock);
+        }
+        PadState in[2];
+        if (!g_kbd_split) { /* port 2 with something of its own (a second controller; also SFA_FAKE_PADS) */
+            PadState q;
+            get_pad(1, &q);
+            ctl1 = q.connected;
+        }
+        int kmode = 0; /* keyboard + one controller */
+        if (coop && !ctl1 && ctl0 && !(g_lb.joined[1] && !g_kbd_split && coop == 2)) {
+            kmode = 1;
+            g_kbd_split = 1; /* to read them apart: port 1 = the keyboard (and --auto-press), port 2 = the controller */
+            PadState k, c;
+            get_pad(0, &k);
+            get_pad(1, &c);
+            if (p1dev < 0) { /* either one is player 1 until one is used */
+                in[0] = k;
+                in[0].buttons |= c.buttons;
+                if (c.stick_x) in[0].stick_x = c.stick_x;
+                int kb = (k.buttons & (BTN_A | BTN_START)) || k.stick_x < -60 || k.stick_x > 60 || (k.buttons & 3);
+                int cb = (c.buttons & (BTN_A | BTN_START)) || c.stick_x < -60 || c.stick_x > 60 || (c.buttons & 3);
+                if ((armed[0] || now - start > 400) && (kb || cb) && !(kb && cb)) p1dev = cb ? 1 : 0;
+                memset(&in[1], 0, sizeof in[1]);
+            } else {
+                in[0] = p1dev == 0 ? k : c;
+                in[1] = p1dev == 0 ? c : k;
+            }
+            g_kbd_split = 0;
+        } else {
+            get_pad(0, &in[0]);
+            if (coop) get_pad(1, &in[1]);
+            else memset(&in[1], 0, sizeof in[1]);
+        }
+        if (!kmode && p1dev >= 0 && !g_lb.joined[1]) p1dev = -1; /* a controller came or went */
+        g_lb.p2_open = coop && (kmode ? p1dev >= 0 : in[1].connected);
+        if (!g_lb.p2_open && g_lb.joined[1] && !(kmode || in[1].connected)) g_lb.joined[1] = g_lb.ready[1] = 0; /* unplugged */
+        /* the panels' captions */
+        if (kmode) {
+            snprintf(g_lb.dev[0], sizeof g_lb.dev[0], "%s", p1dev < 0 ? "Keyboard or controller" : p1dev == 0 ? "Keyboard" : "Controller");
+            snprintf(g_lb.dev[1], sizeof g_lb.dev[1], "%s", p1dev < 0 ? "" : p1dev == 0 ? "Controller" : "Keyboard");
+            snprintf(g_lb.hint[1], sizeof g_lb.hint[1], "%s",
+                     p1dev < 0 ? "Player 1 first: the other one joins here" : p1dev == 0 ? "on the controller" : "on the keyboard (Space)");
+        } else {
+            snprintf(g_lb.dev[0], sizeof g_lb.dev[0], "%s", ctl0 ? "Keyboard / controller 1" : "Keyboard");
+            snprintf(g_lb.dev[1], sizeof g_lb.dev[1], "%s", in[1].connected ? "Controller 2" : "");
+            snprintf(g_lb.hint[1], sizeof g_lb.hint[1], "%s",
+                     !coop ? "This mission is one player" : in[1].connected ? "on the second controller" : "Connect a controller to play together");
+        }
+        if (!coop) snprintf(g_lb.hint[1], sizeof g_lb.hint[1], "This mission is one player");
+        /* input: edges per player */
+        int go_now = 0;
+        for (int i = 0; i < 2; i++) {
+            int b = in[i].buttons, dir = (b & 0x1) || in[i].stick_x < -60 ? -1 : (b & 0x2) || in[i].stick_x > 60 ? 1 : 0;
+            int pressed = b & ~prev[i];
+            if (!armed[i]) { /* a press still held from the menus doesn't count */
+                if (!(b & (BTN_A | BTN_B | BTN_START)) && now - start > 400) armed[i] = 1;
+                pressed = 0;
+            }
+            if (i == 1 && !g_lb.p2_open) pressed = 0, dir = 0;
+            if (i == 1 && !g_lb.joined[1]) {
+                if (pressed & (BTN_A | BTN_START)) { g_lb.joined[1] = 1; printf("[video] lobby: player 2 joined\n"); }
+            } else if (g_lb.ready[i]) {
+                if (pressed & BTN_B) g_lb.ready[i] = 0;
+                else if (pressed & BTN_START) go_now = 1; /* (not A: mashing it shouldn't skip player 2's chance) */
+            } else {
+                if (dir && dir != prevdir[i] && on_foot) g_lb.sel[i] = (g_lb.sel[i] + dir + 5) % 5;
+                if (pressed & (BTN_A | BTN_START)) g_lb.ready[i] = 1;
+                else if ((pressed & BTN_B) && i == 1) { g_lb.joined[1] = 0; printf("[video] lobby: player 2 left\n"); }
+            }
+            prev[i] = b;
+            prevdir[i] = dir;
+        }
+        int all = g_lb.ready[0] && (!g_lb.joined[1] || g_lb.ready[1]);
+        if (!all) g_lb.countdown = -1;
+        else if (go_now || (!g_lb.joined[1] && !g_lb.p2_open)) done = 1;
+        else {
+            if (g_lb.countdown < 0) g_lb.countdown = g_lb.joined[1] ? 1000 : 3000;
+            else if ((g_lb.countdown -= dt) <= 0) done = 1;
+        }
+        SDL_Delay(16);
+    }
+    int two = g_lb.joined[1] && coop;
+    *choice1 = g_lb.sel[0];
+    if (two) *choice2 = g_lb.sel[1];
+    if (two && p1dev >= 0) video_set_keyboard_split(p1dev == 0 ? 1 : 2);
+    g_lobby_active = 0;
+    g_pick_active = 0;
+    printf("[video] lobby: %s, pilots %d / %d\n", two ? "two players" : "one player", g_lb.sel[0], two ? g_lb.sel[1] : -1);
+    fflush(stdout);
+    return two;
 }
 
 static void open_controllers(void) {

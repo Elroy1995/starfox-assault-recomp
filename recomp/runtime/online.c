@@ -69,6 +69,7 @@ static int is_row_highlight(Ctx *c) {
 
 /* fn_800A1160(id, x, y): a menu picture. Skipped: the highlight while Online is chosen. */
 int rt_skip_800A1160(Ctx *c) {
+    { extern void coop_title_pic(Ctx *c); coop_title_pic(c); } /* coop.c: the title menu's CO-OP MODE row */
     if (!is_row_highlight(c)) return 0;
     g_row_seen_ms = SDL_GetTicks();
     g_row_seen_call = g_pad_calls;
