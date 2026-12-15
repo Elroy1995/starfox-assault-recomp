@@ -50,11 +50,17 @@ static void add_file(uint32_t offset, uint32_t size, const char *path) {
 
 static uint32_t be32p(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
-static long file_size(const char *path) {
+/* (64-bit: a disc image can be over 2 or 4 GB, see dvd_init_image) */
+static long long file_size(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
+#ifdef _WIN32
+    _fseeki64(f, 0, SEEK_END);
+    long long n = _ftelli64(f);
+#else
+    fseeko(f, 0, SEEK_END);
+    long long n = (long long)ftello(f);
+#endif
     fclose(f);
     return n;
 }
@@ -98,12 +104,15 @@ static int is_directory(const char *path) {
     return f != NULL;
 }
 
-/* A disc image (.iso/.gcm: the raw 1.4 GB disc) is one file at offset 0. */
+/* A disc image (.iso/.gcm: the raw 1.4 GB disc) is one file at offset 0. Some images are padded past 4 GB
+ * (one reported on GitHub was 4482 MB): the disc's offsets are 32-bit, so only the first 4 GB can be read
+ * anyway. (The size was kept in 32 bits, which wrapped such an image to its first 386 MB: the intro movie
+ * and everything past it read as zeros, and the game waited on a black screen after the Namco logo.) */
 static void dvd_init_image(const char *image) {
-    long size = file_size(image);
+    long long size = file_size(image);
     if (size < 0x2440) rt_fatal("cannot read the disc image %s", image);
-    add_file(0, (uint32_t)size, image);
-    printf("[recomp] dvd: disc image %s (%ld MB)\n", image, size >> 20);
+    add_file(0, size > 0xFFFFFFFFll ? 0xFFFFFFFFu : (uint32_t)size, image);
+    printf("[recomp] dvd: disc image %s (%lld MB)\n", image, size >> 20);
 }
 
 static void dvd_init_folder(const char *root) {
