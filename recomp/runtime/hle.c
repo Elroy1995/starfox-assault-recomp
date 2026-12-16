@@ -425,7 +425,9 @@ void rt_hook_8001D5B4(Ctx *c) {
         fflush(stdout);
     }
 }
-/* (a skip hook, so story co-op can put player 2's port back once the stage is set: coop.c) */
+/* (a skip hook, so story co-op can put player 2's port back once the stage is set: coop.c, and the story
+ * pilot comes back: story_char_after_setup) */
+static void story_char_after_setup(void);
 int rt_skip_8001D5B4(Ctx *c) {
     static int inside;
     if (inside) return 0;
@@ -434,6 +436,7 @@ int rt_skip_8001D5B4(Ctx *c) {
     inside = 1;
     rt_call(c, 0x8001D5B4u);
     inside = 0;
+    story_char_after_setup();
     coop_stage_set();
     return 1;
 }
@@ -467,6 +470,7 @@ void rt_hook_80095750(Ctx *c) {
  * SFA_NO_PILOT_PICKER=1 skips it too (Fox). */
 extern int g_netplay;
 static int g_story_char = -1;                 /* this stage's character when not Fox, else -1 */
+static int g_story_char_stage = -1;           /* ...and that stage */
 int g_story_char2 = -1;                       /* story co-op: player 2's, when not Fox (coop.c creates it) */
 static int g_pick_mission = -1, g_pick_char;  /* the mission picked for and its character */
 static int g_pick_char2;                      /* story co-op: player 2's character */
@@ -587,6 +591,7 @@ void rt_hook_8005F470(Ctx *c) {
         return;
     }
     g_story_char = ch;
+    g_story_char_stage = (int)stage;
     g_story_char_on = 1;
     if (m3) {
         g_story_body_swap = ch;
@@ -600,6 +605,17 @@ void rt_hook_8005F470(Ctx *c) {
         wr32(0x8022BE28u + (uint32_t)ch * 4u, rd32(0x8022BE10u + (uint32_t)ch * 4u));
     }
     fflush(stdout);
+}
+
+/* A mission's later parts run the stage setup (fn_8001D5B4) after the stage start above, and it sets the
+ * pilot byte back to Fox (0). A part that keeps the player from the part before (Mission 4's second) still
+ * showed the chosen pilot, but one that makes a new player (Mission 4's last, after the ride on Falco's
+ * wing) made Fox. So once the setup has run for the stage the pilot was set for, it's set again. */
+static void story_char_after_setup(void) {
+    if (g_story_char < 1 || g_story_char > 3 || g_story_body_swap) return;
+    if ((int)rd8(0x802A2B60u + 0x13C) != g_story_char_stage) return;
+    wr8(0x802A2CA3u, (uint8_t)g_story_char);
+    wr8(0x802A2E4Bu, (uint8_t)g_story_char);
 }
 
 /* fn_8000ECC8(ctl): the game's main state machine, called every frame with its control block; ctl+0x34
