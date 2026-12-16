@@ -21,7 +21,12 @@
  * SFA_BOTS=<ports> (e.g. "234") makes those ports bots during VS matches; for testing,
  * SFA_BOTS_FLY=1 sends every bot for an Arwing, SFA_BOTS_DRIVE=1 for a Landmaster,
  * SFA_BOTS_NO_VEHICLES=1 for neither, and SFA_BOTS_DEBUG=1 logs
- * what each bot is doing, the scores and all damage taken.
+ * what each bot is doing, the scores, all damage taken and how well each weapon hits ([eff]).
+ * On foot, bots also pick up items and use the weapons that work for them (see "weapons and items").
+ * For testing: SFA_BOTS_NO_ITEMS=1 (no going for items), SFA_BOTS_GIVE=<weapon>:<ammo>,... (each bot
+ * gets these when it appears), SFA_BOTS_WEAPON=<weapon> (use that one), SFA_BOTS_FIRE=tap|hold|charge,
+ * SFA_BOTS_NO_DODGE=1 or =<ports> (no jumping when hit, for all bots or those). The debug log also gives
+ * damage taken by each player, how well each bot hits ([effp]) and why a bot died ("out:", "FELL").
  */
 #include <math.h>
 #include <stdio.h>
@@ -38,6 +43,7 @@ static uint32_t g_obj[NPLAYERS];   /* the player objects of the match in progres
 static uint32_t g_obj_frame[NPLAYERS];
 static uint32_t g_frame;            /* counts calls of the frame hook below */
 static uint32_t g_damage;           /* (debug) health lost by all players */
+static uint32_t g_damage_to[4];     /* (debug) ...by each */
 
 static float rdf(uint32_t a) {
     uint32_t w = rd32(a);
@@ -391,6 +397,8 @@ int rt_skip_801020C8(Ctx *c) {
 
 /* fn_8007FE88(player): the per-player update in VS (and elsewhere). */
 static void veh_report(void);
+/* (debug) per weapon: ms spent firing lined up at someone, and the health they lost meanwhile */
+static uint32_t g_eff_ms[18], g_eff_dmg[18], g_effp_ms[4], g_effp_dmg[4];
 void coop_note_update(uint32_t obj);
 void rt_hook_8007FE88(Ctx *c) {
     uint32_t obj = c->r[3];
@@ -415,13 +423,20 @@ void rt_hook_8007FE88(Ctx *c) {
             printf("[bots] frame %u: scores %u %u %u %u; damage %u; map %d cells, %d drops\n", g_frame, rd8(0x802A2E63u),
                    rd8(0x802A2E64u), rd8(0x802A2E65u), rd8(0x802A2E66u), g_damage, g_nnav, g_nhaz);
             veh_report();
+            printf("[bots]   damage taken by player: %u %u %u %u\n", g_damage_to[0], g_damage_to[1], g_damage_to[2], g_damage_to[3]);
+            for (int p = 1; p < 4; p++)
+                if (g_effp_ms[p]) printf("[effp] player %d: fired %.1f s, %u damage, %.0f per s\n", p + 1, g_effp_ms[p] / 1000.0,
+                                         g_effp_dmg[p], g_effp_dmg[p] * 1000.0 / g_effp_ms[p]);
+            for (int w = 0; w < 18; w++)
+                if (g_eff_ms[w]) printf("[eff] weapon %d: fired %.1f s, %u damage, %.0f per s\n", w, g_eff_ms[w] / 1000.0,
+                                        g_eff_dmg[w], g_eff_dmg[w] * 1000.0 / g_eff_ms[w]);
             fflush(stdout);
         }
     }
     { /* (debug) all damage taken, from the players' health */
         static int16_t last_hp[NPLAYERS]; static uint32_t last_obj[NPLAYERS];
         int16_t hp = (int16_t)rd16(obj + 0xDE);
-        if (obj == last_obj[port] && hp < last_hp[port]) g_damage += (uint32_t)(last_hp[port] - hp);
+        if (obj == last_obj[port] && hp < last_hp[port]) { g_damage += (uint32_t)(last_hp[port] - hp); g_damage_to[port] += (uint32_t)(last_hp[port] - hp); }
         last_hp[port] = hp; last_obj[port] = obj;
     }
     g_obj[port] = obj;
@@ -566,6 +581,14 @@ typedef struct {
     uint32_t unstick_until, turn_since; float turn_fx, turn_fz; /* stuck: backing off and jumping until */
     uint32_t fire_since, last_fire; int fire_target, fire_hp; /* shooting at fire_target since, its health then */
     uint32_t chase_since; int chase_target; float chase_dist; /* flying: chasing chase_target, nearest so far */
+    uint32_t item_goal, item_id, item_since;      /* on foot: the item it's walking to (object, its id), since */
+    int item_kind; float item_x, item_z;          /* (debug) that item's kind and place */
+    int last_hp;                                  /* its health last frame (a player gone with health left fell) */
+    uint32_t dodge_until, hit_at; int dodge_hp;   /* dodging: the next jump; when it was last hit; its health */
+    uint32_t item_skip[4]; uint32_t item_skip_until[4]; /* items it couldn't get to, and until when */
+    uint32_t switch_at;                           /* when it last pressed up on the D-pad (next weapon) */
+    uint32_t charge_from;                         /* on foot: holding A for a charged shot since */
+    int given;                                    /* (testing) SFA_BOTS_GIVE applied to this life */
 } BotMind;
 
 static uint32_t next_rand(BotMind *m) {
@@ -573,12 +596,130 @@ static uint32_t next_rand(BotMind *m) {
     return m->rng >> 8;
 }
 static BotMind g_mind[NPLAYERS];
+static int g_eff_last_hp[NPLAYERS][NPLAYERS]; static uint32_t g_eff_last_ms[NPLAYERS];
 
-/* On foot: A fires the blaster, a shot a press (8 hits take a player's 480 health). Facing the target
- * within 12 degrees and in range, a bot fires as fast as presses go (every 200 ms). (Holding A for the
- * charged shot was tried: it hit less.) */
-static void foot_fire(float deg, float dist, float dy, PadState *out, uint32_t now_ms) {
-    if (deg < 12 && dist < 170 && fabsf(dy) < 25 && now_ms % 200 < 100) out->buttons |= 0x100;
+/* ---- weapons and items (on foot) ------------------------------------------------------------------
+ * A player's weapons: the byte at +0x200 is the one in hand (0 = the blaster), and the ammo of weapon w is
+ * the 16-bit number at +0x21A + 2w (-1: unlimited, the blaster; 0: not carried). Up on the D-pad takes the
+ * next weapon carried, down the one before, in the order listed at +0x202. The weapons' table is at
+ * 0x8022BB20, 0x24 bytes each: +4 ammo a pickup gives, +8 the most a player can carry.
+ *
+ * The items lying about: game info (0x802A2B60) +0x184 heads a group of objects (+8: how many), linked by
+ * +0x18; an item's byte +4 is 9, +0x168 its kind (16 bits) and +0x80 its position. A player on foot takes
+ * one by walking within 3 of it (fn_80022BF0, from the player's update fn_8007871C; fn_80084434 then
+ * gives what it holds). Kinds 0-10 are weapons (k_item_weapon), 14-16 restore health, others are
+ * power-ups (a barrier, a booster pack...). */
+#define ITEMS_HEAD (0x802A2B60u + 0x184)
+#define WEAPON_TABLE 0x8022BB20u
+static const int8_t k_item_weapon[11] = {1, 2, 4, 5, 6, 8, 9, 14, 13, 7, 16};
+
+static int weapon_ammo(uint32_t obj, int w) { return (int16_t)rd16(obj + 0x21A + 2 * (uint32_t)w); }
+static int weapon_max(int w) { return (int16_t)rd16(WEAPON_TABLE + 0x24 * (uint32_t)w + 8); }
+
+/* the items on the map now */
+typedef struct { uint32_t obj, id; int kind; float x, y, z; } Item;
+static int items_now(Item *out, int max) {
+    uint32_t o = rd32(ITEMS_HEAD);
+    if (!ppc_is_ram(o)) return 0;
+    int n = 0, left = rd16(o + 8);
+    while (left-- > 0 && n < max && ppc_is_ram(o = rd32(o + 0x18))) {
+        if (rd8(o + 4) != 9) continue;
+        Item *it = &out[n];
+        it->obj = o; it->id = rd32(o); it->kind = rd16(o + 0x168);
+        it->x = rdf(o + 0x80); it->y = rdf(o + 0x84); it->z = rdf(o + 0x88);
+        if (isfinite(it->x) && isfinite(it->y) && isfinite(it->z) && it->kind < 0x1E) n++;
+    }
+    return n;
+}
+
+typedef struct WeaponUse WeaponUse;
+static WeaponUse *weapon_use(int w);
+
+/* how much a bot wants an item of this kind now (0: not at all) */
+static int item_worth(uint32_t me_obj, int kind) {
+    int hp = (int16_t)rd16(me_obj + 0xDE);
+    if (kind >= 0 && kind <= 10) {
+        int w = k_item_weapon[kind], a = weapon_ammo(me_obj, w), mx = weapon_max(w);
+        if (!weapon_use(w)) return 0; /* one bots don't use */
+        return a < 0 || (mx > 0 && a * 2 >= mx) ? 0 : a == 0 ? 3 : 1;
+    }
+    if (kind >= 14 && kind <= 16) return hp < 240 ? 5 : hp < 400 ? 1 : 0;
+    return kind < 0x1E ? 1 : 0;
+}
+
+/* How each weapon is used: how far the target may be (lo-hi), how lined up it must be, how A is pressed,
+ * and how much it's preferred (higher first; the blaster is 1). Measured as damage per second of firing
+ * lined up (SFA_BOTS_DEBUG's [eff] lines, Katina Outpost): blaster taps 45, the Gatling held 50, the heavy
+ * gun (14) 25, the homing launcher 23, the blaster charged 12, the sniper rifle 0 (bots line it up too
+ * rarely). So the Gatling is first where it reaches, the homing launcher only for targets further than the
+ * blaster does well at, and the others aren't used. */
+enum { FIRE_TAP, FIRE_HOLD, FIRE_CHARGE };
+struct WeaponUse { int8_t w, mode, pref; float lo, hi, deg, dy; };
+static WeaponUse k_use[] = {
+    /* w  mode        pref  lo    hi     deg  dy */
+    {6, FIRE_HOLD, 8, 0, 120, 10, 25},   /* Gatling gun */
+    {1, FIRE_TAP, 7, 120, 220, 25, 40},  /* homing launcher */
+    {0, FIRE_TAP, 1, 0, 170, 12, 25},    /* blaster */
+};
+
+static WeaponUse *weapon_use(int w) {
+    for (size_t i = 0; i < sizeof k_use / sizeof k_use[0]; i++) if (k_use[i].w == w) return &k_use[i];
+    return NULL;
+}
+
+/* the weapon to use at this distance: the most preferred one carried (with ammo) that reaches */
+static int weapon_pick(uint32_t obj, float dist) {
+    static int force = -2;
+    if (force == -2) force = getenv("SFA_BOTS_WEAPON") ? atoi(getenv("SFA_BOTS_WEAPON")) : -1;
+    if (force >= 0 && force < 18 && weapon_ammo(obj, force) != 0) return force;
+    int best = 0, bp = 0;
+    for (size_t i = 0; i < sizeof k_use / sizeof k_use[0]; i++) {
+        WeaponUse *u = &k_use[i];
+        if (u->pref > bp && weapon_ammo(obj, u->w) != 0 && dist >= u->lo && dist <= u->hi) { best = u->w; bp = u->pref; }
+    }
+    return best;
+}
+
+/* On foot: picks the weapon for the target's distance (up on the D-pad until it's in hand: one press,
+ * then 350 ms for it to show) and fires it when lined up. The blaster fires a shot a press, as fast as
+ * presses go (every 200 ms; 8 hits take a player's 480 health); held, A charges a shot. */
+static void foot_attack(BotMind *m, uint32_t obj, float deg, float dist, float dy, PadState *out, uint32_t now_ms) {
+    int cur = rd8(obj + 0x200), want = weapon_pick(obj, dist);
+    WeaponUse *cu = weapon_use(cur), *wu = weapon_use(want);
+    /* the one in hand still reaches (with some slack) and isn't less preferred: keep it */
+    if (cu && wu && cur != want && weapon_ammo(obj, cur) != 0 && cu->pref >= wu->pref && dist >= cu->lo - 10.0f &&
+        dist <= cu->hi + 20.0f)
+        want = cur;
+    if (cur != want && weapon_ammo(obj, want) != 0) {
+        if (now_ms - m->switch_at > 350) m->switch_at = now_ms;
+        if (now_ms - m->switch_at < 100) out->buttons |= 0x8;
+        m->charge_from = 0;
+        return;
+    }
+    WeaponUse *u = weapon_use(cur);
+    static WeaponUse other = {0, FIRE_TAP, 1, 0, 170, 12, 25};
+    if (!u) u = &other;
+    int mode = u->mode;
+    static int fmode = -2;
+    if (fmode == -2) {
+        const char *e = getenv("SFA_BOTS_FIRE");
+        fmode = !e ? -1 : !strcmp(e, "hold") ? FIRE_HOLD : !strcmp(e, "charge") ? FIRE_CHARGE : FIRE_TAP;
+    }
+    if (fmode >= 0) mode = fmode;
+    int aimed = deg < u->deg && dist < u->hi + 20.0f && fabsf(dy) < u->dy;
+    if (mode == FIRE_HOLD) {
+        if (aimed) out->buttons |= 0x100;
+    } else if (mode == FIRE_CHARGE) {
+        /* hold A from roughly lined up; let go when lined up after a second (or after 3 s regardless) */
+        if (!m->charge_from && deg < u->deg * 3 && dist < u->hi + 40.0f) m->charge_from = now_ms;
+        if (m->charge_from) {
+            uint32_t held = now_ms - m->charge_from;
+            if ((held > 1000 && aimed) || held > 3000) m->charge_from = 0; /* let go: the shot */
+            else out->buttons |= 0x100;
+        }
+    } else if (aimed && now_ms % 200 < 100) {
+        out->buttons |= 0x100;
+    }
 }
 
 /* Flying an Arwing towards (tx, ty, tz). It turns with the stick's x and pitches with its y (up = nose
@@ -1110,11 +1251,21 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
         if (m->alive) { /* it just died: if it was falling, remember where it went over the edge */
             m->alive = 0;
             if (m->hist[0][1] - m->hist[3][1] > 8.0f) haz_add(m->hist[0][0], m->hist[0][1], m->hist[0][2]);
+            if (getenv("SFA_BOTS_DEBUG")) {
+                printf("[bot %d] out: health was %d, dropped %.0f in its last second, at (%.0f, %.0f, %.0f)%s\n", port + 1,
+                       m->last_hp, m->hist[0][1] - m->hist[3][1], m->hist[3][0], m->hist[3][1], m->hist[3][2],
+                       m->last_hp > 0 ? " -- FELL" : "");
+                fflush(stdout);
+            }
         }
         m->veh_goal = 0;
+        m->item_goal = 0;
+        m->charge_from = 0;
+        m->given = 0;
         if (now_ms % 600 < 150) out->buttons |= 0x100;
         return 1;
     }
+    if (!me.veh) m->last_hp = (int16_t)rd16(g_obj[port] + 0xDE);
     if (!m->rng) m->rng = 0x9E3779B9u * (uint32_t)(port + 1) ^ now_ms;
     if (!m->alive) { /* (back) in the game: start its history afresh */
         m->alive = 1;
@@ -1125,6 +1276,15 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
         m->likes = pick[next_rand(m) % 3];
         if (getenv("SFA_BOTS_FLY")) m->likes = VEH_ARWING;
         if (getenv("SFA_BOTS_DRIVE")) m->likes = VEH_LANDMASTER;
+    }
+    if (!m->given && !me.veh && getenv("SFA_BOTS_GIVE")) { /* (testing) SFA_BOTS_GIVE=<weapon>:<ammo>,... */
+        m->given = 1;
+        for (const char *e = getenv("SFA_BOTS_GIVE"); e && *e;) {
+            int w = 0, a = 0;
+            if (sscanf(e, "%d:%d", &w, &a) == 2 && w > 0 && w < 18) wr16(g_obj[port] + 0x21A + 2 * (uint32_t)w, (uint16_t)a);
+            e = strchr(e, ',');
+            if (e) e++;
+        }
     }
 
     /* target: the nearest other player (wherever they are: on foot or aboard a vehicle) */
@@ -1204,7 +1364,61 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
         }
         if (m->veh_goal) m->veh_goal_since = now_ms;
     }
+    /* an item: one it wants within 120 (health first when hurt), when nobody is near or the item is nearer
+     * than whoever is (the way there over the learned map); it gives up on one after 12 s */
+    Item items[48];
+    int nitems = items_now(items, 48), fetch = 0;
+    if (m->item_goal) {
+        int still = 0;
+        for (int i = 0; i < nitems; i++) if (items[i].obj == m->item_goal && items[i].id == m->item_id) still = 1;
+        if (!still && getenv("SFA_BOTS_DEBUG")) {
+            float d = hypotf(m->item_x - me.x, m->item_z - me.z);
+            printf("[bot %d] item kind %d %s (%.0f away)\n", port + 1, m->item_kind, d < 6.0f ? "taken" : "gone", d);
+            fflush(stdout);
+        }
+        if (!still || m->veh_goal) m->item_goal = 0;
+        else if (now_ms - m->item_since > 12000) {
+            m->item_skip[now_ms / 7 % 4] = m->item_goal; m->item_skip_until[now_ms / 7 % 4] = now_ms + 30000;
+            m->item_goal = 0;
+        }
+    }
+    static int no_items = -1;
+    if (no_items < 0) no_items = getenv("SFA_BOTS_NO_ITEMS") != NULL;
+    if (!m->veh_goal && !no_items && (!m->item_goal || now_ms - m->item_since > 1000)) {
+        float ibest = 1e30f; uint32_t pick = 0, pick_id = 0;
+        float enemy = target >= 0 ? sqrtf(best) : 1e9f;
+        for (int i = 0; i < nitems; i++) {
+            Item *it = &items[i];
+            int skip = 0;
+            for (int k = 0; k < 4; k++) if (m->item_skip[k] == it->obj && now_ms < m->item_skip_until[k]) skip = 1;
+            int worth = item_worth(g_obj[port], it->kind);
+            if (skip || !worth) continue;
+            int claimed = 0; /* another bot is on its way to it (and nearer) */
+            for (int p = 0; p < NPLAYERS; p++) if (p != port && g_mind[p].item_goal == it->obj) claimed = 1;
+            float dx = it->x - me.x, dy = (it->y - me.y) * 3.0f, dz = it->z - me.z, d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (my_node >= 0) {
+                float r;
+                if (nav_route(my_node, nav_near(it->x, it->y, it->z, 20.0f), &r) >= 0 && r > d) d = r;
+            }
+            if (claimed || d > 120.0f) continue;
+            /* worth 5 (health when hurt) always; else only when the nearest player is further than 45, or
+             * further than the item and it's close */
+            if (worth < 5 && enemy < 45.0f && !(d < 25.0f && d < enemy)) continue;
+            float score = d / (float)worth;
+            if (score < ibest) { ibest = score; pick = it->obj; pick_id = it->id; }
+        }
+        if (pick && pick != m->item_goal) { m->item_goal = pick; m->item_id = pick_id; m->item_since = now_ms; }
+        for (int i = 0; i < nitems; i++)
+            if (items[i].obj == m->item_goal) { m->item_kind = items[i].kind; m->item_x = items[i].x; m->item_z = items[i].z; }
+        else if (!pick) m->item_goal = 0;
+    }
     int boarding = 0, press_z = 0;
+    if (m->item_goal && !m->veh_goal) {
+        for (int i = 0; i < nitems; i++)
+            if (items[i].obj == m->item_goal) { tx = items[i].x; ty = items[i].y; tz = items[i].z; }
+        boarding = fetch = 1;
+        if (target < 0) target = port; /* (only used as an index below) */
+    }
     if (m->veh_goal) {
         float vx = rdf(m->veh_goal + 0x70), vy = rdf(m->veh_goal + 0x74), vz = rdf(m->veh_goal + 0x78);
         float d = sqrtf((vx - me.x) * (vx - me.x) + (vy - me.y) * (vy - me.y) + (vz - me.z) * (vz - me.z));
@@ -1249,7 +1463,10 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
     if (!m->idle_since || (clear && !boarding && deg < 15 && dist < 170)) m->idle_since = now_ms; /* (busy shooting) */
     if (now_ms - m->idle_since > 3000 && now_ms >= m->wander_until) {
         /* standing still for 3 s (shooting at a wall, below a ledge...): leave that target for a while */
-        if (boarding) { m->veh_skip = m->veh_goal; m->veh_goal = 0; m->veh_pause_until = now_ms + 12000; }
+        if (fetch) {
+            m->item_skip[now_ms / 7 % 4] = m->item_goal; m->item_skip_until[now_ms / 7 % 4] = now_ms + 30000;
+            m->item_goal = 0;
+        } else if (boarding) { m->veh_skip = m->veh_goal; m->veh_goal = 0; m->veh_pause_until = now_ms + 12000; }
         else m->ignore_until[target] = now_ms + 6000;
         float h = atan2f(me.fz, me.fx) + 1.57f + (float)(next_rand(m) % 1000) / 1000.0f * 3.14f;
         m->wander_x = cosf(h);
@@ -1315,8 +1532,37 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
         if (now_ms % 600 < 150) out->buttons |= 0x10;
         m->still_since = m->idle_since = now_ms; /* (pressed against the hull: not stuck) */
     }
+    /* Dodging: in a fight (someone on foot within 130, lined up), a bot that was hit in the last 1.5 s jumps
+     * (B) now and then, 0.6-1.6 s apart, still facing its target and firing. (Strafing with L was tried
+     * first: shots fired around it hardly ever hit, 2 damage a second of firing against 23 for bots that
+     * didn't, and the strafing bots were hit more, not less.) Jumping in place can't take it over an edge. */
+    /* (testing) SFA_BOTS_NO_DODGE=1: no dodging; =<ports>, e.g. 34: not those players */
+    const char *nd = getenv("SFA_BOTS_NO_DODGE");
+    int no_dodge = nd && (!strcmp(nd, "1") || strchr(nd, '1' + port));
+    {
+        int hp_now = (int16_t)rd16(g_obj[port] + 0xDE);
+        if (m->dodge_hp && hp_now < m->dodge_hp) m->hit_at = now_ms;
+        m->dodge_hp = hp_now;
+    }
+    if (!no_dodge && !boarding && clear && target != port && other_hp(target) > 0 && dist < 130.0f && deg < 20.0f &&
+        m->hit_at && now_ms - m->hit_at < 1500 && now_ms >= m->unstick_until) {
+        if (now_ms >= m->dodge_until) m->dodge_until = now_ms + 600 + next_rand(m) % 1000;
+        if (m->dodge_until - now_ms < 120) out->buttons |= 0x200;
+    }
     if (!boarding && clear) {
-        foot_fire(deg, dist, dy, out, now_ms);
+        foot_attack(m, g_obj[port], deg, dist, dy, out, now_ms);
+        { /* (debug) efficiency per weapon */
+            int w = rd8(g_obj[port] + 0x200) % 18, thp = other_hp(target);
+            uint32_t dt = now_ms - g_eff_last_ms[port];
+            if ((out->buttons & 0x100) && dt < 200 && thp >= 0) {
+                g_eff_ms[w] += dt; g_effp_ms[port] += dt;
+                if (thp < g_eff_last_hp[port][target]) {
+                    g_eff_dmg[w] += (uint32_t)(g_eff_last_hp[port][target] - thp);
+                    g_effp_dmg[port] += (uint32_t)(g_eff_last_hp[port][target] - thp);
+                }
+            }
+            g_eff_last_hp[port][target] = thp; g_eff_last_ms[port] = now_ms;
+        }
         /* shots that don't land: firing at someone for 2.5 s without their health (+0xDE: 480 when full,
          * a blaster shot takes 60) going down means something is in the way: leave them for a while */
         int hp = other_hp(target);
@@ -1341,9 +1587,12 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
     if (debug && now_ms - last_dbg[port] >= 5000) {
         last_dbg[port] = now_ms;
         printf("[bot %d] at (%.0f, %.0f, %.0f) facing (%.2f, %.2f) -> %s %d at %.0f (dy %.0f), angle %.0f, %s%s, "
-               "stick %d,%d\n", port + 1, me.x, me.y, me.z, me.fx, me.fz, boarding ? "vehicle for" : "player",
+               "stick %d,%d\n", port + 1, me.x, me.y, me.z, me.fx, me.fz, fetch ? "item for" : boarding ? "vehicle for" : "player",
                boarding ? port + 1 : target + 1, dist, dy, ang * 57.3f,
                now_ms < m->wander_until ? "wandering" : clear ? "chasing" : "going round", walk ? " walking" : "", out->stick_x, out->stick_y);
+        printf("[bot %d]   weapon %d (ammo %d), health %d%s\n", port + 1, rd8(g_obj[port] + 0x200),
+               weapon_ammo(g_obj[port], rd8(g_obj[port] + 0x200)), (int16_t)rd16(g_obj[port] + 0xDE),
+               fetch ? "" : "");
         fflush(stdout);
     }
     return 1;
