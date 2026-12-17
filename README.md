@@ -24,7 +24,17 @@
 </p>
 
 > [!NOTE]
-> 🌐 **Online multiplayer is coming soon!** VS matches over the internet, with public rooms, Quick Match and private room codes, are being worked on. Watch this repo (**Watch → Custom → Releases**) to hear when it's out.
+> ## 🌐 VS ONLINE IS COMING TOMORROW: December 18!
+>
+> **Play VS matches over the internet with up to 4 players.** Just pick **Online** in VS Mode.
+>
+> - ⚡ **Quick Match:** jump straight into an open room
+> - 🏠 **Public rooms:** browse the list and pick one
+> - 🔒 **Private rooms:** share a short code with your friends
+> - 🖥️ **Full screen for everyone:** each player sees their own view, not split screen, in 16:9
+> - 🎮 **Windows, Linux and Steam Deck:** all play together
+>
+> Watch this repo (**Watch → Custom → Releases**) to know the moment it's out!
 
 > [!IMPORTANT]
 > This project contains **no game files**. You need your own copy of *Star Fox: Assault* (USA, `GF7E01`) as a disc image.
@@ -56,7 +66,7 @@
 | 🧑‍🚀 **Story as anyone** | Play the story missions' on-foot parts as Falco, Slippy or Krystal instead of Fox. |
 | 🧩 **Mods** | Drop-in folders replace any of the game's files: models, textures, levels, music, text. |
 | 🖼️ **HD texture packs** | Dolphin texture packs work as they are. |
-| 🌐 **Online play** | *Coming soon:* VS matches over the internet with public rooms, Quick Match and private codes. |
+| 🌐 **Online play** | *Coming December 18:* VS matches over the internet with public rooms, Quick Match and private codes. |
 | 🔄 **Updates** | The start screen tells you when a new version is out and installs it for you. Your saves stay. |
 
 ## 🚀 Getting started
