@@ -572,6 +572,17 @@ static int g_dump;
  * Guest-visible sizes stay the same; only the GL framebuffer, scissor, EFB copy textures and
  * presenting are scaled. 0 asked = from the window height at startup. */
 static int g_rs = 1, g_rs_asked = -1;
+/* Where the game's picture goes in the window: as big as fits, in the shape of a TV picture (4:3, or 16:9 in
+ * widescreen). The game copies 448 lines, not 480, and a TV (or Dolphin) stretches them over its whole
+ * height; kept at their own shape they were a little wider than the TV's, so a 16:9 screen got bars above
+ * and below. */
+static void picture_rect(int ww, int wh, int *dx, int *dy, int *dw, int *dh) {
+    double ar = g_widescreen ? 16.0 / 9.0 : 4.0 / 3.0;
+    if (ww > wh * ar) { *dh = wh; *dw = (int)(wh * ar + 0.5); }
+    else { *dw = ww; *dh = (int)(ww / ar + 0.5); }
+    *dx = (ww - *dw) / 2; *dy = (wh - *dh) / 2;
+}
+
 /* Widescreen (g_widescreen, gx.c): the EFB is also 4/3 as wide, so the wider picture gets its own pixels.
  * Horizontal scale = g_xn / 3 (g_rs * 3, or g_rs * 4 in widescreen); SX maps EFB x to GL x. */
 static int g_xn = 3;
@@ -1349,9 +1360,8 @@ static void render(GxFrame *f) {
     glViewport(0, 0, ww, wh);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    double aw = g_widescreen ? sw * 4.0 / 3.0 : sw; /* the picture's shape: 4/3 wider in widescreen */
-    double scale = ww / aw < (double)wh / sh ? ww / aw : (double)wh / sh;
-    int dw = (int)(aw * scale), dh = (int)(sh * scale), dx = (ww - dw) / 2, dy = (wh - dh) / 2;
+    int dx, dy, dw, dh;
+    picture_rect(ww, wh, &dx, &dy, &dw, &dh);
     glBlitFramebuffer(SX(sx), gy0, SX(sx + sw), gy1, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
     frame_overlay(ww, wh, dx, dy, dw, dh);
@@ -1796,9 +1806,8 @@ static void present_picker(void) {
     glViewport(0, 0, ww, wh);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    double aw = g_widescreen ? sw * 4.0 / 3.0 : sw; /* the picture's shape: 4/3 wider in widescreen */
-    double scale = ww / aw < (double)wh / sh ? ww / aw : (double)wh / sh;
-    int dw = (int)(aw * scale), dh = (int)(sh * scale), dx = (ww - dw) / 2, dy = (wh - dh) / 2;
+    int dx, dy, dw, dh;
+    picture_rect(ww, wh, &dx, &dy, &dw, &dh);
     glBlitFramebuffer(SX(sx), gy0, SX(sx + sw), gy1, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     if (!g_pick_active && g_overlay_fn) {
         g_overlay_fn(ww, wh);
