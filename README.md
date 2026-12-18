@@ -24,9 +24,11 @@
 </p>
 
 > [!NOTE]
-> ## 🌐 VS ONLINE IS COMING TOMORROW: December 18!
+> ## 🌐 VS ONLINE IS COMING NEXT WEEK!
 >
 > **Play VS matches over the internet with up to 4 players.** Just pick **Online** in VS Mode.
+>
+> *Update: online play was planned for December 18, but it's moving to next week so it can get a smoother start and a few more fixes. Thanks for your patience!*
 >
 > - ⚡ **Quick Match:** jump straight into an open room
 > - 🏠 **Public rooms:** browse the list and pick one
@@ -66,7 +68,7 @@
 | 🧑‍🚀 **Story as anyone** | Play the story missions' on-foot parts as Falco, Slippy or Krystal instead of Fox. |
 | 🧩 **Mods** | Drop-in folders replace any of the game's files: models, textures, levels, music, text. |
 | 🖼️ **HD texture packs** | Dolphin texture packs work as they are. |
-| 🌐 **Online play** | *Coming December 18:* VS matches over the internet with public rooms, Quick Match and private codes. |
+| 🌐 **Online play** | *Coming next week:* VS matches over the internet with public rooms, Quick Match and private codes. |
 | 🔄 **Updates** | The start screen tells you when a new version is out and installs it for you. Your saves stay. |
 
 ## 🚀 Getting started
