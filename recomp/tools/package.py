@@ -19,16 +19,15 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-ONLINE_TXT = """Online
-------
+ONLINE_TXT = """Online (beta)
+-------------
 VS Mode > Number of Players > Online (the row under 4 Players): Quick Match, the list of open rooms,
 making a room (public, or private with a code to give friends) and joining with a code. When the
-room's host starts, every player's game restarts into the match (a few seconds).
-For now the room server runs on one of your own PCs: server/room_server.py (Python 3), or on Windows
-double-click server/start-room-server.bat. It shows the address to enter in the game (Online >
-Room server); on the PC running it, enter 127.0.0.1. Other devices (a Steam Deck too) must be on the
-same home network, and Windows asks once to let Python through its firewall: allow it on private
-networks. The name you show to others and the server's address are kept in user/online.cfg.
+room's host starts, everyone goes straight to the stage select together. Only the host can start
+and pause the match; anyone can leave at any time (Back/Select or Esc, or hold Start; other players
+can also press Start), and leaving takes you back to the Online menu. There's nothing to set up:
+the game connects to the project's room server by itself. The name you show to others is kept in
+user/online.cfg. Online play is in beta: if something goes wrong, please report it on GitHub.
 
 """
 
@@ -176,7 +175,7 @@ def main():
             f.write(LAUNCHER)
         os.chmod(launcher, os.stat(launcher).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    online = os.environ.get("SFA_PACKAGE_ONLINE") == "1"  # online play is hidden for now (online.c: SFA_ONLINE=1)
+    online = os.environ.get("SFA_PACKAGE_ONLINE") != "0"  # online play and its notes (SFA_PACKAGE_ONLINE=0 leaves them out)
     if online:
         srv = os.path.join(dest, "server")  # the online room server (Python)
         os.makedirs(srv)

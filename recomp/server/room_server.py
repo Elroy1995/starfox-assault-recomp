@@ -23,8 +23,10 @@ import struct
 import time
 
 # game messages (netplay.c), passed between a started room's players
-GAME_TYPES = {1, 2, 3, 4, 5}
+GAME_TYPES = {1, 2, 3, 4, 5, 7}  # 7: MSG_STATS
 MSG_SETTINGS, MSG_FILE, MSG_START = 3, 4, 5
+MSG_GONE = 6  # (to the games) the player in slot [0] left the match
+MSG_STATS = 7  # (from a game) how it's running, a line for the log
 # lobby
 L_HELLO, L_LIST, L_ROOMS, L_CREATE, L_JOIN, L_QUICK = 16, 17, 18, 19, 20, 21
 L_STATE, L_START, L_KICK, L_LEAVE, L_ERROR, L_KICKED = 22, 23, 24, 25, 26, 27
@@ -75,6 +77,7 @@ class Client:
         self.room = None
         self.ping_ms = 0
         self.ping_sent = 0.0
+        self.pings = []  # the last few round trips: ping_ms is their median, so one Wi-Fi spike doesn't count
         self.closed = False
 
     async def send(self, mtype, body=b""):
@@ -162,13 +165,20 @@ class Server:
             await self.end_launch(room, "A player left while the match was starting")
             return
         if room.started:
-            # a match can't go on without a player: end it for everyone
-            log.info("room %s: %s left during the match; ending it", room.code, c.name)
-            self.rooms.pop(room.code, None)
+            # the others play on: their games treat the player's controller as idle from the last input passed on
+            # (this message comes after it on every connection, so all the games agree where that is)
+            slot = room.slots.index(c) if c in room.slots else room.players.index(c)
+            if c in room.players:
+                room.players.remove(c)
+            log.info("room %s: %s (player %d) left the match; %d still playing", room.code, c.name, slot + 1,
+                     len(room.players))
+            if not room.players:
+                self.rooms.pop(room.code, None)
+                log.info("room %s closed", room.code)
+                return
+            data = struct.pack(">BI", MSG_GONE, 1) + bytes([slot])
             for p in room.players:
-                if p is not c:
-                    p.room = None
-                    p.close()
+                p.send_nowait(data)
             return
         if c in room.players:
             room.players.remove(c)
@@ -297,6 +307,10 @@ class Server:
         room = c.room
         if not room or not room.started:
             return
+        if mtype == MSG_STATS:  # just for the log
+            text = "".join(ch for ch in body[:200].decode("ascii", "replace") if ch.isprintable())
+            log.info("room %s: %s: %s", room.code, c.name, text)
+            return
         slot = room.players.index(c)
         if mtype in (MSG_SETTINGS, MSG_FILE, MSG_START):
             if slot != 0:
@@ -335,7 +349,8 @@ class Server:
             await c.send(L_PING)
         elif mtype == L_PONG:
             if c.ping_sent:
-                c.ping_ms = int((time.monotonic() - c.ping_sent) * 1000)
+                c.pings = (c.pings + [int((time.monotonic() - c.ping_sent) * 1000)])[-7:]
+                c.ping_ms = sorted(c.pings)[len(c.pings) // 2]
                 c.ping_sent = 0.0
         elif mtype == L_LIST:
             lines = [r.line() for r in self.rooms.values() if r.public and r.open() and r.players[0].version == c.version]
@@ -372,12 +387,16 @@ class Server:
             await self.start(c, f)
 
     async def pinger(self, c):
-        """measure each lobby connection's round trip every few seconds"""
+        """measure each lobby connection's round trip: often at first, then every 2 seconds"""
         try:
+            n = 0
             while not c.closed and not (c.room and c.room.started):
-                await asyncio.sleep(5)
+                n += 1
+                await asyncio.sleep(0.5 if n < 6 else 2)
                 if c.closed or (c.room and c.room.started):
                     break
+                if c.ping_sent and time.monotonic() - c.ping_sent < 3:
+                    continue  # the last one hasn't come back yet (its answer would count against this one)
                 c.ping_sent = time.monotonic()
                 await c.send(L_PING)
         except asyncio.CancelledError:

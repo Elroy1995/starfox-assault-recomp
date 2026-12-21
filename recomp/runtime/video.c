@@ -131,6 +131,8 @@ static SDL_GameController *g_controllers[NPADS];
 static int g_auto_press;
 
 void video_set_auto_press(int on) { g_auto_press = on; }
+static volatile int g_back_hit; /* the controller's Back / View button or Escape was pressed (video_back_pressed) */
+int video_back_pressed(void) { int b = g_back_hit; g_back_hit = 0; return b; }
 static volatile int g_auto_play; /* a stage is running: auto-press plays instead of tapping START */
 void video_set_auto_play(int on) { g_auto_play = on; }
 
@@ -181,6 +183,10 @@ static void poll_controller(int slot) {
         p.substick_y = (int8_t)-axis8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
         p.trigger_l = (uint8_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT) / 128);
         p.trigger_r = (uint8_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) / 128);
+        static uint8_t back_was[8];
+        uint8_t back = SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK);
+        if (back && !back_was[slot & 7]) g_back_hit = 1; /* (not a GameCube button: netplay.c uses it to leave) */
+        back_was[slot & 7] = back;
         if (p.trigger_l > 200) p.buttons |= 0x40; /* digital L/R click at the end of the travel */
         if (p.trigger_r > 200) p.buttons |= 0x20;
         p.connected = 1;
@@ -307,6 +313,9 @@ static void poll_keyboard(void) {
         SDL_UnlockMutex(g_pad_lock);
         return;
     }
+    static Uint8 esc_was;
+    if (k[SDL_SCANCODE_ESCAPE] && !esc_was) g_back_hit = 1;
+    esc_was = k[SDL_SCANCODE_ESCAPE];
     if (k[SDL_SCANCODE_RETURN]) p.buttons |= 0x1000;
     if (k[SDL_SCANCODE_SPACE] || k[SDL_SCANCODE_J]) p.buttons |= 0x100;
     if (k[SDL_SCANCODE_K] || k[SDL_SCANCODE_BACKSPACE]) p.buttons |= 0x200;
@@ -518,6 +527,8 @@ void video_audio_push(const int16_t *pcm, int frames) {
  * read rate is nudged by up to 0.5% toward the target fill, with linear interpolation. After running
  * dry it fades out and waits until the target is buffered again before resuming. */
 static int g_audio_muted; /* SFA_MUTE=1 (testing): the audio device plays silence */
+static volatile int g_audio_hush; /* video_audio_mute: silent for now (netplay.c, while the seamless start runs fast) */
+void video_audio_mute(int on) { g_audio_hush = on; }
 static void audio_callback(void *user, Uint8 *stream, int len) {
     (void)user;
     int16_t *out = (int16_t *)stream;
@@ -558,7 +569,7 @@ static void audio_callback(void *user, Uint8 *stream, int len) {
         }
     }
     SDL_AtomicUnlock(&g_ring_lock);
-    if (g_audio_muted) memset(stream, 0, (size_t)len); /* SFA_MUTE: everything as usual, but silent */
+    if (g_audio_muted || g_audio_hush) memset(stream, 0, (size_t)len); /* SFA_MUTE: everything as usual, but silent */
 }
 
 /* ---- frame queue --------------------------------------------------------------------------------- */

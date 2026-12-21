@@ -26,6 +26,7 @@
 #define PATH_SEP "\\"
 #else
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dirent.h>
@@ -441,6 +442,12 @@ void updater_relaunch(const char *const *args) {
     }
     _exit(0);
 #else
+    /* the new game starts as from scratch: nothing of this one stays open in it (its window's and the audio's
+     * connections, sockets), or the desktop (gamescope on a Steam Deck) can keep showing this one */
+    for (int fd = 3; fd < 4096; fd++) {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
     execv(g_exe, (char *const *)args);
     _exit(0);
 #endif

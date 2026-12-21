@@ -963,6 +963,18 @@ static void view_note_scissor(uint32_t v) {
         g_quad_last = nb;
     }
 }
+/* a batch that's one rectangle over (most of) the screen: its whole width, from the top down past the middle */
+static int covers_screen(const GxFrame *f, const GxBatch *bt) {
+    if (bt->count < 4 || bt->count > 6) return 0;
+    float x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+    for (uint32_t i = 0; i < bt->count; i++) {
+        const GxVertex *v = &f->verts[bt->first + i];
+        if (v->w == 0) return 0;
+        float x = v->x / v->w, y = v->y / v->w;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    return x0 <= -0.98f && x1 >= 0.98f && y1 >= 0.98f && y0 <= -0.5f; /* (the pause menu's stops at -0.7) */
+}
 static void view_skips(GxFrame *f) {
     static int dbg = -1, dbg_n, seen_ok, n_frames, n_bad, n_parts;
     if (dbg < 0) dbg = getenv("SFA_NET_SOLO_DEBUG") != NULL;
@@ -995,9 +1007,14 @@ static void view_skips(GxFrame *f) {
     }
     /* HUD parts: only when there's one per view (a moment after a player is defeated one can be missing, and
      * then which is which isn't known: all are shown) */
+    uint32_t hud_end = f->nbatches; /* the last part ends where something over the whole screen starts (the pause
+                                     * menu, which opens with a dark quad over the screen): that's for every player */
+    if (g_nparts == count && count > 0)
+        for (uint32_t k = (uint32_t)g_part_at[count - 1]; k < f->nbatches; k++)
+            if (covers_screen(f, &f->batches[k])) { hud_end = k; break; }
     for (int p = 0; g_nparts == count && p < count; p++) {
         if (p == show) continue;
-        uint32_t a = (uint32_t)g_part_at[p], b = p + 1 < g_nparts ? (uint32_t)g_part_at[p + 1] : f->nbatches;
+        uint32_t a = (uint32_t)g_part_at[p], b = p + 1 < g_nparts ? (uint32_t)g_part_at[p + 1] : hud_end;
         for (uint32_t k = a; k < b && k < f->nbatches; k++) f->batches[k].skip = 1;
         for (uint32_t k = 0; k < f->nclears; k++)
             if (f->clears[k].at_batch >= a && f->clears[k].at_batch < b) f->clears[k].skip = 1;

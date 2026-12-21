@@ -647,9 +647,14 @@ static void exception(Ctx *c, uint32_t fn, int code, int is_interrupt) {
 
 #define DET_VI_TICKS (40500000ull * 1001ull / 60000ull) /* one retrace at 59.94 Hz */
 static uint64_t g_det_next_vi;
+extern int g_det_fast; /* netplay.c: the seamless start runs as fast as it can */
+static double ref_host; /* det_pace: g_vtime ref_v was real time ref_host */
+static uint64_t ref_v;
+/* netplay.c: the game just waited `s` seconds for the other players' input. Those are gone for good: don't run
+ * the next frames faster to make them up, or this machine is soon ahead again and waits again (stutter). */
+void det_pace_shift(double s) { if (ref_host != 0) ref_host += s; }
 static void det_pace(void) { /* keep g_vtime from running ahead of the real clock */
-    static double ref_host;
-    static uint64_t ref_v;
+    if (g_det_fast) { ref_host = 0; return; } /* (and the clock starts afresh after it) */
     double h = now_s();
     if (ref_host == 0) { ref_host = h; ref_v = g_vtime; return; }
     double target = ref_host + (double)(g_vtime - ref_v) / 40500000.0;

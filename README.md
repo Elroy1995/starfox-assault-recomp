@@ -24,19 +24,21 @@
 </p>
 
 > [!NOTE]
-> ## 🌐 VS ONLINE IS COMING NEXT WEEK!
+> ## 🌐 VS ONLINE IS HERE! (BETA)
 >
 > **Play VS matches over the internet with up to 4 players.** Just pick **Online** in VS Mode.
 >
-> *Update: online play was planned for December 18, but it's moving to next week so it can get a smoother start and a few more fixes. Thanks for your patience!*
+> *Online play is in **beta**: it plays smoothly in testing, but it's new, so please [report anything odd](https://github.com/Elroy1995/starfox-assault-recomp/issues) you run into. Thanks for testing!*
 >
 > - ⚡ **Quick Match:** jump straight into an open room
 > - 🏠 **Public rooms:** browse the list and pick one
 > - 🔒 **Private rooms:** share a short code with your friends
 > - 🖥️ **Full screen for everyone:** each player sees their own view, not split screen, in 16:9
 > - 🎮 **Windows, Linux and Steam Deck:** all play together
+> - 🚀 **Seamless start:** when the host starts, everyone goes straight to the stage select together
+> - 🚪 **Leave any time:** leaving takes you back to the Online menu while the others keep playing
 >
-> Watch this repo (**Watch → Custom → Releases**) to know the moment it's out!
+> **[Download the latest release](https://github.com/Elroy1995/starfox-assault-recomp/releases/latest)**, or let the start screen update your game for you.
 
 > [!IMPORTANT]
 > This project contains **no game files**. You need your own copy of *Star Fox: Assault* (USA, `GF7E01`) as a disc image.
@@ -68,7 +70,7 @@
 | 🧑‍🚀 **Story as anyone** | Play the story missions' on-foot parts as Falco, Slippy or Krystal instead of Fox. |
 | 🧩 **Mods** | Drop-in folders replace any of the game's files: models, textures, levels, music, text. |
 | 🖼️ **HD texture packs** | Dolphin texture packs work as they are. |
-| 🌐 **Online play** | *Coming next week:* VS matches over the internet with public rooms, Quick Match and private codes. |
+| 🌐 **Online play** *(beta)* | VS matches over the internet for 2-4 players: Quick Match, public rooms and private codes. |
 | 🔄 **Updates** | The start screen tells you when a new version is out and installs it for you. Your saves stay. |
 
 ## 🚀 Getting started

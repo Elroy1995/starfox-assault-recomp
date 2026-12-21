@@ -788,6 +788,9 @@ static void story_select(Ctx *c, uint32_t o) {
 int g_coop_mode;
 extern int g_netplay;
 static uint32_t g_menu_o;        /* the menu object (rt_hook_90C03D84) */
+uint32_t coop_menu_object(void) { return g_menu_o; } /* (netplay.c: the seamless start) */
+static uint32_t g_menu_draws; /* menu frames drawn (netplay.c: are the menus up?) */
+uint32_t coop_menu_draws(void) { return g_menu_draws; }
 static volatile uint64_t g_tm_seen; /* timebase when the title highlight was last drawn */
 static volatile int g_tm_sel;    /* CO-OP MODE is chosen */
 #define TM_SEEN_RECENTLY (g_tm_seen && rt_timebase() - g_tm_seen < 40500000ull / 8)
@@ -889,6 +892,7 @@ void coop_title_pads(uint32_t status) {
 void rt_hook_90C03D84(Ctx *c) {
     uint32_t o = c->r[3];
     g_menu_o = o;
+    g_menu_draws++;
     story_select(c, o);
     static int on = -1;
     if (on < 0) on = getenv("SFA_MENU_TRACE") != NULL;

@@ -54,9 +54,24 @@ typedef int sock_t;
 #define MAGIC "SFANET01"
 #define RING 512 /* frames of input kept */
 
-enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_SETTINGS = 3, MSG_FILE = 4, MSG_START = 5 };
+enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_SETTINGS = 3, MSG_FILE = 4, MSG_START = 5,
+       MSG_GONE = 6 /* (from a room server) player [0] left the match */,
+       MSG_STATS = 7 /* (to a room server, for its log) how this game is running: a line of text */ };
 
 int g_netplay;           /* 1 while a netplay session runs */
+/* The seamless start (a game restarted from a room): every copy boots and presses its own way through the
+ * title and VS menus to Select Stage, with the same presses on the same frames (auto_press), so they stay
+ * identical without sending anything; meanwhile the "Starting the match" screen shows (online.c) and the game
+ * runs as fast as it can, silent. At Select Stage the lockstep starts at its frame 0, as a match always did:
+ * the faster machine waits there for the others. SFA_ROOM_AUTO=0 turns it off (the game boots as usual). */
+static int g_auto;               /* pressing through the menus */
+static int g_back;               /* the same after leaving a match, to the Online menu (online_leave_restart) */
+static int g_back_ready;         /* there: online.c opens the Online menu */
+static int g_auto_show;          /* the starting screen: 1 while pressing, 2 waiting for the others */
+static uint64_t g_auto_tb0;      /* the game's clock when it began */
+static uint64_t g_auto_t0;       /* (log) when it began */
+int g_det_fast;                  /* threads.c: no pacing to the real clock */
+void video_audio_mute(int on);
 static int g_host, g_me, g_players, g_delay = 3;
 static int g_relay; /* 1: playing through the room server (g_peer[0] is it, for the room's host too) */
 static sock_t g_peer[4] = {BAD_SOCK, BAD_SOCK, BAD_SOCK, BAD_SOCK}; /* host: by port; joiner: [0] = host */
@@ -253,7 +268,9 @@ extern int launcher_fps60(void);
 static int send_setup(sock_t s, int fps60, int players, int slot) {
     char names[16][260];
     int nf = list_card_files(names, 16);
-    uint8_t set[8] = {(uint8_t)(fps60 > 0), (uint8_t)g_delay, (uint8_t)players, (uint8_t)slot, (uint8_t)(g_widescreen != 0)};
+    extern double g_draw_distance; /* hle.c: it changes the game's own memory, so everyone takes the host's (+1: 0 = not sent) */
+    uint8_t set[8] = {(uint8_t)(fps60 > 0), (uint8_t)g_delay, (uint8_t)players, (uint8_t)slot, (uint8_t)(g_widescreen != 0),
+                      (uint8_t)((getenv("SFA_DRAW_DISTANCE") ? atof(getenv("SFA_DRAW_DISTANCE")) : g_draw_distance) > 1.0 ? 2 : 1)};
     if (send_msg(s, MSG_SETTINGS, set, sizeof set) < 0) return -1;
     for (int i = 0; i < nf; i++) {
         char path[600];
@@ -395,6 +412,11 @@ static int recv_setup(sock_t s) {
             g_players = b[2];
             if (!g_relay) g_me = b[3]; /* through a room server: the slot it gave */
             if (len >= 5) g_net_wide = b[4];
+            if (len >= 6 && b[5]) { /* the host's draw distance (hle.c), or the games drift apart */
+                extern double g_draw_distance;
+                g_draw_distance = b[5] == 2 ? 3.0 : 1.0;
+                printf("[netplay] draw distance: the host's (%s)\n", b[5] == 2 ? "far" : "the game's own");
+            }
         } else if (type == MSG_FILE && len >= 4) {
             uint32_t nl = get32(b);
             if (nl < 200 && 4 + nl <= len) {
@@ -472,7 +494,7 @@ void netplay_cancel(void) {
  * any UI, SFA_ROOM_START=<players> makes a room's host start once that many are in, SFA_ROOM_NAME=<name>,
  * SFA_ROOM_SERVER=<address>[:<port>] (default ROOM_SERVER, port 47821). */
 #ifndef ROOM_SERVER
-#define ROOM_SERVER "" /* set when the project's room server is online */
+#define ROOM_SERVER "64.177.8.15" /* the project's room server */
 #endif
 #define ROOM_PORT 47821
 enum {
@@ -654,7 +676,7 @@ static int SDLCALL room_thread(void *arg) {
         room_lock();
         g_rooms.state = -1;
         room_unlock();
-        if (!g_cancel) ns_set(-1, "Couldn't reach the room server: is it running, and the address right?");
+        if (!g_cancel) ns_set(-1, "Couldn't reach the online service: check your internet connection");
         return 0;
     }
     tune(s);
@@ -794,6 +816,8 @@ static void room_disconnect(void) {
 static int room_env_start(const char *r) {
     const char *nm = getenv("SFA_ROOM_NAME");
     if (!strcmp(r, "ticket")) { /* a game restarted to start a match (online.c): just wait for the others */
+        g_auto = g_auto_show = !(getenv("SFA_ROOM_AUTO") && atoi(getenv("SFA_ROOM_AUTO")) == 0); /* then the seamless start */
+        if (g_auto) { extern void online_starting_screen(void); online_starting_screen(); }
         const char *tk = getenv("SFA_ROOM_TICKET");
         snprintf(g_room_ticket, sizeof g_room_ticket, "%s", tk ? tk : "");
         if (netplay_room_connect(nm) < 0) return -1;
@@ -847,6 +871,15 @@ static int room_env_start(const char *r) {
 int netplay_init(void) {
     if (g_ns_state != 2) {
         const char *h = getenv("SFA_NETPLAY_HOST"), *j = getenv("SFA_NETPLAY_JOIN"), *r = getenv("SFA_ROOM");
+        if (r && !*r) r = NULL; /* (emptied by online_leave_restart) */
+        const char *bk = getenv("SFA_ROOM_BACK"); /* online_leave_restart: back to the Online menu */
+        if (bk && *bk == '1' && !h && !j && !r) {
+            extern void online_starting_screen(void);
+            g_back = 1;
+            g_auto_show = 3;
+            online_starting_screen();
+        }
+        SDL_setenv("SFA_ROOM_BACK", "", 1); /* (not for a restart after this one) */
         if (!h && !j && !r) return 0;
         if (r) {
             if (room_env_start(r) < 0) {
@@ -884,9 +917,15 @@ int netplay_init(void) {
 }
 
 /* ---- the frame loop ---------------------------------------------------------------------------------- */
+/* Players who left the match (a room server's MSG_GONE): the server sends it to everyone after the last input it
+ * passed on from them, so every game has the same inputs from them, up to g_gone_from, and idle ones after. */
+static int g_gone[4];
+static uint32_t g_last_in[4];   /* the frame after the latest input from each port */
+static uint32_t g_gone_from[4]; /* their controller is idle from this frame on */
 static void store(uint32_t frame, int port, const uint8_t *pad) {
     memcpy(g_in[frame % RING][port], pad, 12);
     g_have[frame % RING][port] = frame + 1;
+    if (frame + 1 > g_last_in[port]) g_last_in[port] = frame + 1;
 }
 
 static void broadcast_input(uint32_t frame, int port, const uint8_t *pad, int except) {
@@ -930,6 +969,30 @@ static void lost(const char *why) {
     fflush(stdout);
 }
 
+/* ---- time sync ------------------------------------------------------------------------------------------
+ * Lockstep keeps the games on the same frame, but not at the same moment: one can run a little ahead of the
+ * other, and then the other's inputs reach it just in time (or late: it waits, a stutter) while its own reach the
+ * other early. Each game measures its margin: how many frames before it needs them the others' inputs arrive.
+ * They're sent along with the RAM hashes; with the same delay both ways, the difference between the two margins is
+ * twice how far apart the games are, and the one ahead slows down a little (a millisecond or so a frame) until the
+ * margins match, so the network's ups and downs fall on the slack both have. */
+static uint32_t g_need;           /* the frame being waited for */
+static double g_margin_sum;       /* margins of the inputs since the last hash, */
+static uint32_t g_margin_n;
+static double g_my_margin = -99;  /* the average sent with the last hash */
+static double g_their_margin[4] = {-99, -99, -99, -99};
+static double g_slow;             /* seconds still to lose (spread over the next frames) */
+static double g_slowed;           /* (log) seconds lost since the last report */
+static void sync_check(int from) {
+    if (g_my_margin < -90 || g_their_margin[from] < -90) return;
+    double ahead = (g_their_margin[from] - g_my_margin) / 2; /* frames this game is ahead of theirs */
+    if (ahead > 0.5) {
+        double frame_s = 1.0 / ((g_net_fps60 >= 0 ? g_net_fps60 : launcher_fps60()) > 0 ? 60 : 30);
+        double s = (ahead > 4 ? 4 : ahead) * frame_s * 0.5; /* half of it per second: no overshoot */
+        if (s > g_slow) g_slow = s;
+    }
+}
+
 /* Read and handle one message from socket s (index i). Returns -1 when the connection is gone. */
 static int pump_one(int i) {
     int type;
@@ -940,36 +1003,94 @@ static int pump_one(int i) {
         uint32_t frame = get32(b);
         int port = b[4] & 3;
         store(frame, port, b + 5);
+        if (port != g_me) { g_margin_sum += (double)(int32_t)(frame - g_need); g_margin_n++; }
         if (g_host && !g_relay) broadcast_input(frame, port, b + 5, i); /* relay to the other joiners */
-    } else if (type == MSG_HASH && len == 13) {
+    } else if (type == MSG_HASH && (len == 13 || len == 15)) {
         uint32_t frame = get32(b);
         uint64_t h = (uint64_t)get32(b + 4) << 32 | get32(b + 8);
         int from = b[12] & 3;
         check_hash(frame, h, from);
+        if (len == 15 && from != g_me) { /* their margin, in 16ths of a frame */
+            g_their_margin[from] = (int16_t)(b[13] << 8 | b[14]) / 16.0;
+            sync_check(from);
+        }
         if (g_host && !g_relay) { /* relay */
             for (int p = 1; p < g_players; p++)
                 if (p != i && g_peer[p] != BAD_SOCK) send_msg(g_peer[p], MSG_HASH, b, len);
         }
+    } else if (type == MSG_GONE && len == 1 && (b[0] & 3) != g_me && !g_gone[b[0] & 3]) {
+        int port = b[0] & 3, left = 0;
+        g_gone[port] = 1;
+        g_gone_from[port] = g_last_in[port];
+        for (int p = 0; p < g_players; p++) if (p != g_me && !g_gone[p]) left++;
+        printf("[netplay] player %d left the match (idle from frame %u)\n", port + 1, g_gone_from[port]);
+        fflush(stdout);
+        char t[160];
+        int owner = 0;
+        while (owner < g_players - 1 && g_gone[owner]) owner++;
+        if (!left)
+            snprintf(t, sizeof t, "Player %d left the match: you're the only one here. Back / View (Esc) or holding Start leaves too.", port + 1);
+        else if (port < owner && owner == g_me)
+            snprintf(t, sizeof t, "Player %d (the host) left the match: you're the host now.", port + 1);
+        else
+            snprintf(t, sizeof t, "Player %d left the match.", port + 1);
+        video_toast(t);
     }
     free(b);
     return 0;
 }
 
-/* wait until every player's input for `frame` is here (up to 20 s), reading whatever arrives */
-static void wait_for(uint32_t frame) {
+/* read whatever has arrived, without waiting (each frame: the margins are measured when inputs arrive) */
+static void drain(void) {
+    for (int round = 0; round < 64 && !g_lost; round++) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        sock_t maxs = 0;
+        int any = 0;
+        for (int i = 0; i < 4; i++)
+            if (g_peer[i] != BAD_SOCK) { FD_SET(g_peer[i], &fds); if (g_peer[i] > maxs) maxs = g_peer[i]; any = 1; }
+        if (!any) return;
+        struct timeval tv = {0, 0};
+        if (select((int)maxs + 1, &fds, NULL, NULL, &tv) <= 0) return;
+        for (int i = 0; i < 4; i++)
+            if (g_peer[i] != BAD_SOCK && FD_ISSET(g_peer[i], &fds) && pump_one(i) < 0) {
+                closesock(g_peer[i]);
+                g_peer[i] = BAD_SOCK;
+                lost("a player disconnected");
+                return;
+            }
+    }
+}
+
+/* wait until every player's input for `frame` is here (up to `secs` s), reading whatever arrives */
+static uint32_t g_waits;      /* (log) frames that had to wait, */
+static double g_waited;       /* for this long in all, */
+static double g_waited_most;  /* the longest, since the last report */
+void det_pace_shift(double s); /* threads.c */
+static double now_sec(void) { return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency(); }
+static void wait_for(uint32_t frame, int secs) {
+    double t0 = now_sec();
     for (;;) {
         int missing = 0;
         for (int p = 0; p < g_players; p++)
-            if (g_have[frame % RING][p] != frame + 1) missing = 1;
-        if (!missing || g_lost) return;
+            if (g_have[frame % RING][p] != frame + 1 && !(g_gone[p] && frame >= g_gone_from[p])) missing = 1;
+        if (!missing || g_lost) {
+            double w = now_sec() - t0;
+            if (w > 0.001 && frame > 0) {
+                g_waits++;
+                g_waited += w;
+                if (w > g_waited_most) g_waited_most = w;
+            }
+            return;
+        }
         fd_set fds;
         FD_ZERO(&fds);
         sock_t maxs = 0;
         for (int i = 0; i < 4; i++)
             if (g_peer[i] != BAD_SOCK) { FD_SET(g_peer[i], &fds); if (g_peer[i] > maxs) maxs = g_peer[i]; }
-        struct timeval tv = {20, 0};
+        struct timeval tv = {secs, 0};
         int n = select((int)maxs + 1, &fds, NULL, NULL, &tv);
-        if (n <= 0) { lost("no input from the other players for 20 s"); return; }
+        if (n <= 0) { lost(secs > 20 ? "the other players didn't get to the match" : "no input from the other players for 20 s"); return; }
         for (int i = 0; i < 4; i++)
             if (g_peer[i] != BAD_SOCK && FD_ISSET(g_peer[i], &fds) && pump_one(i) < 0) {
                 closesock(g_peer[i]);
@@ -988,13 +1109,178 @@ static uint64_t ram_hash(void) {
     return h;
 }
 
+/* ---- the seamless start --------------------------------------------------------------------------------- */
+#define P_DOWN 0x4
+#define P_UP 0x8
+#define P_A 0x100
+#define P_START 0x1000
+#define AUTO_LIMIT_MS 90000u /* game time: past this (a screen it doesn't know, say) the players take over */
+#if RT_GAME_PAL
+#define VS_MENU "m2:fn_6_6B28" /* the VS menus' update (coop.c: M2_VS) */
+#else
+#define VS_MENU "m2:fn_6_6918"
+#endif
+uint32_t coop_menu_object(void);
+const char *rt_func_containing(uint32_t addr);
+/* a press held for a while, as a person would, by the game's clock (the same on every copy; the controller is read
+ * many times a frame): buttons 200 ms of every 700, directions 450 of 1000 (with the stick, which menus also read) */
+#define PRESS(k) (n % 700 < 200)
+#define PRESS_DIR(k) (n % 1000 < 450)
+/* this frame's buttons on port 1: a press now and then, by the menu screen showing (the menu
+ * object's +0x50; +0x20 its update function). All of it is the game's own state, so every copy presses alike. */
+static uint16_t auto_press(uint32_t n /* ms of game time */, int *done) {
+    uint32_t o = coop_menu_object();
+    if (!o) return PRESS(30) ? P_START : 0; /* the logos and the intro */
+    uint32_t scr = rd8(o + 0x50);
+    int vs = !strcmp(rt_func_containing(rd32(o + 0x20)), VS_MENU);
+    if (scr == 0x5B) return PRESS(20) ? P_START : 0; /* PRESS START */
+    if (scr == 0x5D) { /* the title menu, waiting (5E: moving): VS. MODE is its second row (+0x52) */
+        uint32_t row = rd8(o + 0x52);
+        if (row != 1) return PRESS_DIR(12) ? (row < 1 ? P_DOWN : P_UP) : 0;
+        return PRESS(20) ? P_A : 0;
+    }
+    if (vs && scr == 0x24 && g_back) { *done = 1; return 0; } /* back to the Online menu: it's on this screen */
+    if (vs && scr == 0x24) { /* Number of Players: the room's (rows 2, 3, 4) */
+        uint32_t row = rd8(0x802995F0u), want = (uint32_t)(g_players - 2);
+        if (row != want) return PRESS_DIR(12) ? (row < want ? P_DOWN : P_UP) : 0;
+        return PRESS(20) ? P_A : 0;
+    }
+    if (vs && scr == 0x26) return PRESS(30) ? P_A : 0; /* VS Setup: as it is */
+    if (vs && scr == 0x0C) *done = 1; /* Select Stage */
+    return 0;
+}
+static void auto_pads(uint8_t *st) {
+    if (!g_auto_tb0) g_auto_tb0 = rt_timebase();
+    uint32_t n = (uint32_t)((rt_timebase() - g_auto_tb0) / 40500u); /* ms */
+    int done = n >= AUTO_LIMIT_MS;
+    uint16_t b = auto_press(n, &done);
+    for (int port = 0; port < 4; port++) {
+        uint8_t *dst = st + port * 12;
+        memset(dst, 0, 12);
+        dst[10] = (uint8_t)(port < g_players || port == 0 ? 0 : 0xFF);
+    }
+    st[0] = (uint8_t)(b >> 8);
+    st[1] = (uint8_t)b;
+    if (b & P_DOWN) st[3] = (uint8_t)(int8_t)-100;
+    if (b & P_UP) st[3] = 100;
+    if (!done) return;
+    if (g_back) {
+        g_back = 0;
+        g_back_ready = 1;
+        g_auto_show = 0;
+        g_det_fast = 0;
+        video_audio_mute(0);
+        printf("[netplay] back at the menus after %u ms of game time (%.1f s)\n", n, (SDL_GetTicks64() - g_auto_t0) / 1000.0);
+        fflush(stdout);
+        return;
+    }
+    g_auto = 0;
+    g_auto_show = 2;
+    g_det_fast = 0;
+    video_audio_mute(0);
+    printf("[netplay] %s after %u ms of game time (%.1f s): the match starts here\n", n >= AUTO_LIMIT_MS ? "menus not finished" : "at Select Stage",
+           n, (SDL_GetTicks64() - g_auto_t0) / 1000.0);
+    fflush(stdout);
+}
+int netplay_starting(void) { return g_auto_show; }
+int netplay_back_ready(void) { int r = g_back_ready; g_back_ready = 0; return r; } /* (online.c) */
+
+/* ---- leaving a match: the Back / View button (Escape) asks, A leaves, B stays ------------------------------ */
+static int g_leaving;            /* the question is up (online.c draws it) */
+static uint16_t g_leave_hold;    /* buttons that answered it, kept from the game until let go */
+int netplay_leaving(void) { /* 1: the host's question, 2: anyone else's (they can't pause) */
+    if (!g_leaving) return 0;
+    int owner = 0;
+    while (owner < g_players - 1 && g_gone[owner]) owner++;
+    return g_me == owner ? 1 : 2;
+}
+int video_back_pressed(void);
+void online_leave_restart(void); /* online.c */
+static void leave_match(void) {
+    printf("[netplay] leaving the match\n");
+    fflush(stdout);
+    for (int i = 0; i < 4; i++)
+        if (g_peer[i] != BAD_SOCK) { closesock(g_peer[i]); g_peer[i] = BAD_SOCK; }
+    online_leave_restart(); /* (doesn't return) */
+}
+/* this machine's controller, before it's sent: the question takes it while it's up */
+static void leave_pads(uint8_t *local) {
+    uint16_t b = (uint16_t)(local[0] << 8 | local[1]);
+    static uint16_t prev;
+    uint16_t edge = b & ~prev;
+    prev = b;
+    static uint32_t start_held; /* or Start: held for 2 seconds by the host (a press pauses the game for everyone), */
+    start_held = (b & P_START) && !g_leaving ? start_held + 1 : 0;
+    int ask = video_back_pressed();
+    if (start_held == (g_net_fps60 == 0 ? 60u : 120u)) { ask = 1; g_leave_hold = P_START; }
+    int owner = 0; /* pressed by anyone else (only the host's Start reaches the game: netplay_pads) */
+    while (owner < g_players - 1 && g_gone[owner]) owner++;
+    if (g_me != owner && (edge & P_START) && !g_leaving) { ask = 1; g_leave_hold = P_START; }
+    if (ask) {
+        g_leaving = !g_leaving;
+        if (!g_leaving) g_leave_hold = b;
+    } else if (g_leaving && (edge & P_A)) {
+        leave_match();
+    } else if (g_leaving && (edge & 0x200 /* B */)) {
+        g_leaving = 0;
+        g_leave_hold = b;
+    }
+    g_leave_hold &= b;
+    if (g_leaving) { memset(local, 0, 10); return; }
+    if (g_leave_hold) {
+        b &= (uint16_t)~g_leave_hold;
+        local[0] = (uint8_t)(b >> 8);
+        local[1] = (uint8_t)b;
+    }
+}
+
+/* Between matches the menus are the host's: the other players' controllers only count while choosing their
+ * pilots (Select Player, screens 06 and 07). The menus are up when their draw ran since the last read. */
+uint32_t coop_menu_draws(void);
+/* 2: everything; 1: Start (it starts the match from Select Player too); 0: nothing */
+static int g_menus_up; /* the menus are showing (not a match) */
+static int others_locked_out(void) {
+    static uint32_t seen;
+    uint32_t d = coop_menu_draws();
+    int menus = d != seen;
+    seen = d;
+    g_menus_up = menus;
+    if (!menus) return 0;
+    uint32_t o = coop_menu_object();
+    if (!o || strcmp(rt_func_containing(rd32(o + 0x20)), VS_MENU)) return 0;
+    uint32_t scr = rd8(o + 0x50);
+    return scr != 0x06 && scr != 0x07 ? 2 : 1;
+}
+
 /* PADRead (hle.c), after the live input is in status[]: send this machine's controller for a later frame
  * and replace all four ports with the players' inputs for this frame. */
 void netplay_pads(uint32_t status) {
+    if (!g_netplay && g_back) { /* after leaving a match: on to the Online menu, as fast as it goes */
+        if (!g_auto_t0) {
+            g_auto_t0 = SDL_GetTicks64();
+            g_det_fast = 1;
+            video_audio_mute(1);
+        }
+        auto_pads(ppc_ram(status));
+        return;
+    }
     if (!g_netplay) return;
     uint8_t *st = ppc_ram(status);
+    if (g_auto) {
+        if (!g_auto_t0) {
+            g_auto_t0 = SDL_GetTicks64();
+            g_det_fast = !(getenv("SFA_ROOM_AUTO_SLOW") != NULL);
+            video_audio_mute(1);
+        }
+        auto_pads(st);
+        return;
+    }
     uint8_t local[12];
     memcpy(local, st, 12); /* this machine's controller is its port 1 */
+    static int leave_at = -1; /* SFA_LEAVE_AT=<frame> (testing): leave the match then */
+    if (leave_at < 0) leave_at = getenv("SFA_LEAVE_AT") ? atoi(getenv("SFA_LEAVE_AT")) : 0;
+    if (leave_at && g_frame == (uint32_t)leave_at) leave_match();
+    leave_pads(local);
     uint32_t f = g_frame++;
     if (!g_lost) {
         store(f + (uint32_t)g_delay, g_me, local);
@@ -1004,7 +1290,47 @@ void netplay_pads(uint32_t status) {
         uint8_t idle[12] = {0};
         for (int p = 0; p < g_players; p++) store(f, p, idle);
     }
-    wait_for(f);
+    g_need = f;
+    drain();
+    if (g_slow > 0) { /* time sync: this game is ahead, lose a little time each frame */
+        double s = g_slow < 0.0015 ? g_slow : 0.0015;
+        det_pace_shift(s);
+        g_slow -= s;
+        g_slowed += s;
+    }
+    wait_for(f, f == 0 && g_auto_show ? 180 : 20); /* the first frame after the seamless start: others may still be on their way */
+    if (g_auto_show) {
+        g_auto_show = 0;
+        printf("[netplay] everyone is at Select Stage\n");
+        fflush(stdout);
+        video_toast(g_me == 0 ? "You're the host: you pick the stage and start the match. To leave: Back / View (Esc), or hold Start."
+                              : "The host picks the stage and starts the match. To leave: Back / View (Esc), or hold Start.");
+    }
+    if (f % 600 == 599) { /* (log) how much this machine waited for the others: stutter, if it's a lot */
+        static double t_last;
+        double t = now_sec(), fps = t_last > 0 ? 600 / (t - t_last) : 0;
+        t_last = t;
+        char line[200];
+        snprintf(line, sizeof line, "%.1f fps; waited on %u frames, %.0f ms in all, longest %.0f ms; margin %.1f frames here, %.1f there; "
+                 "slowed %.0f ms", fps, g_waits, g_waited * 1000, g_waited_most * 1000, g_my_margin,
+                 g_their_margin[g_me == 0 ? 1 : 0], g_slowed * 1000);
+        printf("[netplay] last 10 s: %s\n", line);
+        if (g_relay && !g_lost) { /* the room server logs it: how a match ran, on every machine */
+            char m[220];
+            int n = snprintf(m, sizeof m, "player %d, %s: %s", g_me + 1,
+#ifdef _WIN32
+                             "Windows",
+#else
+                             "Linux",
+#endif
+                             line);
+            send_msg(g_peer[0], MSG_STATS, m, (uint32_t)(n < (int)sizeof m ? n : (int)sizeof m - 1));
+        }
+        g_slowed = 0;
+        fflush(stdout);
+        g_waits = 0;
+        g_waited = g_waited_most = 0;
+    }
     for (int port = 0; port < 4; port++) {
         uint8_t *dst = st + port * 12;
         if (port < g_players && g_have[f % RING][port] == f + 1) {
@@ -1015,17 +1341,46 @@ void netplay_pads(uint32_t status) {
             dst[10] = (uint8_t)(port < g_players ? 0 : 0xFF); /* players who left read as idle; others unplugged */
         }
     }
+    /* The host runs the match: only their Start reaches the game (it starts matches, and pauses them, and the pause
+     * menu's Quit ends the match for everyone). If the host left, the next player in line takes over. The others
+     * leave with Back / View or by holding Start (leave_pads, before this). */
+    int owner = 0;
+    while (owner < g_players - 1 && g_gone[owner] && f >= g_gone_from[owner]) owner++;
+    int lock = others_locked_out();
+    { /* the last one here, back at the menus (the match quit or over): out of the room, to the Online menu */
+        int others = 0;
+        for (int p = 0; p < g_players; p++) if (p != g_me && !g_gone[p]) others++;
+        static uint32_t menus_for;
+        extern uint32_t g_game_state; /* hle.c: 6 at the menus, 12 and up in a match (its pause menu too) */
+        menus_for = g_players > 1 && !others && g_menus_up && g_game_state < 12 ? menus_for + 1 : 0;
+        if (menus_for == 30) { printf("[netplay] alone at the menus: leaving the room\n"); leave_match(); }
+    }
+    for (int port = 0; port < 4; port++) {
+        if (port == owner) continue;
+        uint8_t *dst = st + port * 12;
+        if (lock == 2) memset(dst, 0, 10);
+        else dst[0] &= (uint8_t)~(P_START >> 8);
+    }
     if (f % 60 == 30 && !g_lost) { /* compare hashes about once a second */
         uint64_t h = ram_hash();
         unsigned slot = (f / 60) % HSLOTS;
         g_hash_mine[slot] = h;
         g_hash_frame[slot] = f + 1;
         for (int p = 0; p < g_players; p++) if (p != g_me) compare(slot, p);
-        uint8_t m[13];
+        uint8_t m[15];
         put32(m, f);
         put32(m + 4, (uint32_t)(h >> 32));
         put32(m + 8, (uint32_t)h);
         m[12] = (uint8_t)g_me;
+        if (g_margin_n) { /* time sync: this second's average margin */
+            g_my_margin = g_margin_sum / g_margin_n;
+            g_margin_sum = 0;
+            g_margin_n = 0;
+            for (int p = 0; p < g_players; p++) if (p != g_me && !g_gone[p]) sync_check(p);
+        }
+        int16_t mm = (int16_t)(g_my_margin < -90 ? -32000 : g_my_margin * 16);
+        m[13] = (uint8_t)((uint16_t)mm >> 8);
+        m[14] = (uint8_t)mm;
         if (g_host && !g_relay) { for (int p = 1; p < g_players; p++) if (g_peer[p] != BAD_SOCK) send_msg(g_peer[p], MSG_HASH, m, sizeof m); }
         else send_msg(g_peer[0], MSG_HASH, m, sizeof m);
     }
@@ -1037,6 +1392,7 @@ void netplay_room_disconnect(void) {
     room_disconnect();
 }
 const char *netplay_room_name(void) { return g_room_name; }
+const char *netplay_room_default_server(void) { return ROOM_SERVER; }
 void netplay_room_set_server(const char *addr) {
     room_lock();
     snprintf(g_room_server, sizeof g_room_server, "%s", addr ? addr : "");

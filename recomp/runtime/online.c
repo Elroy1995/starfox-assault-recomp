@@ -16,7 +16,9 @@
  * ticket the server gave it (SFA_ROOM=ticket, SFA_ROOM_TICKET): netplay needs every copy to start from the same
  * state, so each one boots afresh into the match, from the room's host's settings and memory card saves.
  *
- * Hidden for now (the room server isn't online yet): SFA_ONLINE=1 shows the row.
+ * The game connects to the project's room server (netplay.c ROOM_SERVER), whose address isn't shown; room_server= in
+ * user/online.cfg (or SFA_ROOM_SERVER) can point it at
+ * another one (room_server.py on a PC of your own). SFA_ONLINE=0 hides the row.
  *
  * Testing: SFA_MENU_DEBUG=1 logs the screen's draws and presses; SFA_ONLINE_KEYS=<keys> gives the restarted game
  * --auto-keys (video.c) (and SFA_ONLINE_DUMP=1 --dump-frames), SFA_ONLINE_ENV=K=V|K=V sets more for it,
@@ -97,7 +99,88 @@ static void frame_box(float x, float y, float w, float h, float t, const float c
 }
 
 /* drawn over every presented game frame (render thread): the row while the screen is up */
+/* the seamless start (netplay.c): the game runs to Select Stage behind this, as fast as it can */
+int netplay_starting(void);
+int netplay_local_port(void);
+static void draw_starting(int ww, int wh, int st) {
+    float bg[4], white[4], muted[4], line[4];
+    rgb(bg, 6, 12, 22, 1);
+    rgb(white, 255, 255, 255, 1);
+    rgb(muted, 150, 170, 190, 1);
+    rgb(line, 52, 88, 134, 1);
+    vui_rect(0, 0, (float)ww, (float)wh, bg);
+    float s = wh / 720.0f, cx = ww / 2.0f, cy = wh * 0.40f;
+    vui_text_centered(st == 3 ? "LEAVING THE MATCH" : "STARTING THE MATCH", cx, cy, 46 * s, white, 1);
+    vui_rect(cx - 220 * s, cy + 66 * s, 440 * s, 2 * s, line);
+    char sub[96];
+    int me = netplay_local_port();
+    snprintf(sub, sizeof sub, "%s", st == 3 ? "Back to the Online menu" : st == 2 ? "Waiting for the other players" : "Heading to the stage select");
+    int dots = (int)(SDL_GetTicks() / 400 % 4);
+    for (int i = 0; i < dots; i++) strcat(sub, ".");
+    vui_text_centered(sub, cx, cy + 92 * s, 26 * s, muted, 0);
+    if (me >= 0) {
+        char who[48];
+        snprintf(who, sizeof who, "You're player %d", me + 1);
+        vui_text_centered(who, cx, cy + 140 * s, 22 * s, muted, 0);
+    }
+}
+/* the question when leaving a match (netplay.c: Back / Escape) */
+int netplay_leaving(void);
+int netplay_back_ready(void);
+static void draw_leaving(int ww, int wh, int who) {
+    float shade[4], box[4], edge[4], white[4], muted[4];
+    rgb(shade, 0, 0, 0, 0.55f);
+    rgb(box, 10, 20, 36, 0.96f);
+    rgb(edge, 52, 88, 134, 1);
+    rgb(white, 255, 255, 255, 1);
+    rgb(muted, 160, 180, 200, 1);
+    vui_rect(0, 0, (float)ww, (float)wh, shade);
+    float s = wh / 720.0f, bw = 520 * s, bh = 210 * s, bx = (ww - bw) / 2, by = (wh - bh) / 2;
+    vui_rect(bx - 2 * s, by - 2 * s, bw + 4 * s, bh + 4 * s, edge);
+    vui_rect(bx, by, bw, bh, box);
+    vui_text_centered("LEAVE THE MATCH?", ww / 2.0f, by + 34 * s, 36 * s, white, 1);
+    vui_text_centered(who == 2 ? "The match goes on: only the host can pause it." : "The others keep playing without you.",
+                      ww / 2.0f, by + 96 * s, 22 * s, muted, 0);
+    vui_text_centered("A: Leave        B: Keep playing", ww / 2.0f, by + 146 * s, 26 * s, white, 1);
+}
+/* (netplay.c) leaving a match: the game starts again as usual, out of the room */
+void online_leave_restart(void) {
+    SDL_setenv("SFA_ROOM", "", 1);
+    SDL_setenv("SFA_ROOM_TICKET", "", 1);
+    SDL_setenv("SFA_ROOM_BACK", "1", 1);       /* netplay.c: straight back to the Online menu, */
+    SDL_setenv("SFA_DETERMINISTIC", "1", 1);   /* running fast there behind the screen (deterministic time) */
+    const char *args[6];
+    int n = 0;
+    args[n++] = "sfa";
+    args[n++] = "--play";
+    static char winsize[48];
+    if (video_fullscreen()) args[n++] = "--fullscreen";
+    else {
+        int w, h;
+        video_window_size(&w, &h);
+        snprintf(winsize, sizeof winsize, "--window=%dx%d", w, h);
+        args[n++] = winsize;
+    }
+    if (g_boot_root) args[n++] = g_boot_root;
+    args[n] = NULL;
+    updater_relaunch(args);
+}
+
+/* (netplay.c, before the game boots) the starting screen from the very first frame */
+static void draw_row(int ww, int wh, float x, float y, float w, float h);
+void online_starting_screen(void) { video_frame_overlay(draw_row); }
+
 static void draw_row(int ww, int wh, float x, float y, float w, float h) {
+    int st = netplay_starting();
+    if (st) {
+        if (vui_begin()) { draw_starting(ww, wh, st); vui_end(ww, wh); }
+        return;
+    }
+    int lv = g_netplay ? netplay_leaving() : 0;
+    if (lv) {
+        if (vui_begin()) { draw_leaving(ww, wh, lv); vui_end(ww, wh); }
+        return;
+    }
     if (g_netplay || SDL_GetTicks() - g_row_seen_ms > 120) return;
     if (!vui_begin()) return;
     g_fx = x; g_fy = y; g_fw = w; g_fh = h;
@@ -127,9 +210,8 @@ static void draw_row(int ww, int wh, float x, float y, float w, float h) {
 
 /* ---- the room screens ----------------------------------------------------------------------------------- */
 enum { S_CONNECT, S_HOME, S_BROWSE, S_CREATE, S_CODE, S_NAME, S_WAIT, S_LOBBY, S_STARTING, S_FAIL, S_SERVER };
-#define NHOME 6
-static const char *const k_home[NHOME] = {"Quick Match", "Browse Rooms", "Create Room", "Join with Code", "Name",
-                                          "Room server"};
+#define NHOME 5 /* (the server's address isn't shown or asked: user/online.cfg room_server= for one of your own) */
+static const char *const k_home[NHOME] = {"Quick Match", "Browse Rooms", "Create Room", "Join with Code", "Name"};
 static const char k_server_chars[] = "0123456789.:abcdefghijklmnopqrstuvwxyz-";
 #define SERVER_LEN 60
 static const char k_code_chars[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -155,7 +237,10 @@ static void ui_msg(OnlineUi *u, const char *m) {
     u->msg_until = SDL_GetTicks() + 4500;
 }
 
-/* the player name and the room server's address, kept in user/online.cfg (SFA_ONLINE_NAME and SFA_ROOM_SERVER win) */
+/* the player name and the room server's address, kept in user/online.cfg (SFA_ONLINE_NAME and SFA_ROOM_SERVER win).
+ * The address is kept only when it isn't the project's own server, as room_server= (test builds before the server
+ * was online kept a home-network address as server=, which is no longer read). */
+const char *netplay_room_default_server(void);
 static void load_cfg(char *name, char *server) {
     name[0] = server[0] = 0;
     FILE *f = fopen("user/online.cfg", "r");
@@ -163,19 +248,21 @@ static void load_cfg(char *name, char *server) {
     while (f && fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (!strncmp(line, "name=", 5)) snprintf(name, NAME_LEN + 1, "%s", line + 5);
-        if (!strncmp(line, "server=", 7)) snprintf(server, SERVER_LEN + 1, "%s", line + 7);
+        if (!strncmp(line, "room_server=", 12)) snprintf(server, SERVER_LEN + 1, "%s", line + 12);
     }
     if (f) fclose(f);
     const char *e = getenv("SFA_ONLINE_NAME");
     if (e && *e) snprintf(name, NAME_LEN + 1, "%s", e);
     e = getenv("SFA_ROOM_SERVER");
     if (e && *e) snprintf(server, SERVER_LEN + 1, "%s", e);
+    if (!server[0]) snprintf(server, SERVER_LEN + 1, "%s", netplay_room_default_server());
     if (!name[0]) snprintf(name, NAME_LEN + 1, "Pilot%04u", (unsigned)(SDL_GetPerformanceCounter() % 10000));
 }
 static void save_cfg(const char *name, const char *server) {
     FILE *f = fopen("user/online.cfg", "w");
     if (!f) return;
-    fprintf(f, "name=%s\nserver=%s\n", name, server);
+    fprintf(f, "name=%s\n", name);
+    if (strcmp(server, netplay_room_default_server())) fprintf(f, "room_server=%s\n", server);
     fclose(f);
 }
 
@@ -321,14 +408,11 @@ static void draw_online(int ww, int wh) {
         help = "B  back";
         break;
     case S_FAIL: {
-        snprintf(line, sizeof line, "Couldn't reach the room server at %s.", u.server[0] ? u.server : "(no address)");
-        vui_text(line, lx, ly - 6 * s, 24 * s, warn, 0);
-        vui_text("The room server must be running on a PC: in this game's folder, open server\\start-room-server.bat", lx,
-                 ly + 30 * s, 19 * s, muted, 0);
-        vui_text("and leave its window open. On that PC enter 127.0.0.1; on other devices, the address its window shows.", lx,
-                 ly + 56 * s, 19 * s, muted, 0);
-        const char *items[3] = {"Try again", "Change the room server address", "Back to the menu"};
-        for (int i = 0; i < 3; i++) {
+        (void)line;
+        vui_text("Couldn't reach the online service.", lx, ly - 6 * s, 24 * s, warn, 0);
+        vui_text("Check this device's internet connection, then try again.", lx, ly + 30 * s, 19 * s, muted, 0);
+        const char *items[2] = {"Try again", "Back to the menu"};
+        for (int i = 0; i < 2; i++) {
             float y = ly + 104 * s + i * (rh + gap);
             int on = i == u.sel;
             if (on) vui_rect(lx - 3 * s, y - 3 * s, lw + 6 * s, rh + 6 * s, edge);
@@ -349,8 +433,7 @@ static void draw_online(int ww, int wh) {
             vui_rect(lx, y, lw, rh, on ? accent : card);
             vui_text(k_home[i], lx + 22 * s, y + rh / 2 - 14 * s, 26 * s, on || i < 4 ? white : muted, on);
             const char *side = i == 0 ? "Join an open room, or open one" : i == 1 ? "Public rooms, lowest ping first"
-                             : i == 2 ? "Public or private, 2-4 players" : i == 3 ? "A friend's private room"
-                             : i == 4 ? u.name : u.server;
+                             : i == 2 ? "Public or private, 2-4 players" : i == 3 ? "A friend's private room" : u.name;
             vui_text(side, lx + lw - 22 * s - vui_text_w(side, 19 * s), y + rh / 2 - 10 * s, 19 * s, on ? white : muted, 0);
         }
         help = "A  choose        B  back to the menu";
@@ -410,9 +493,9 @@ static void draw_online(int ww, int wh) {
         break;
     }
     case S_SERVER: {
-        vui_text("The address of the PC running the room server (room_server.py), as it shows when it starts.", lx,
-                 ly, 20 * s, muted, 0);
-        vui_text("On that PC itself: 127.0.0.1", lx, ly + 30 * s, 20 * s, faint, 0);
+        vui_text("Only to play on a room server of your own (room_server.py): its address, as it shows when it starts.",
+                 lx, ly, 20 * s, muted, 0);
+        vui_text("Leave it empty for the game's own server.", lx, ly + 30 * s, 20 * s, faint, 0);
         float fy = ly + 80 * s, fh = 70 * s;
         vui_rect(lx - 3 * s, fy - 3 * s, lw + 6 * s, fh + 6 * s, edge);
         vui_rect(lx, fy, lw, fh, card);
@@ -535,17 +618,9 @@ static void online_run(void) {
             if (in & B_B) done = 1;
             break;
         case S_FAIL:
-            if (in & B_UP) u.sel = (u.sel + 2) % 3;
-            if (in & B_DOWN) u.sel = (u.sel + 1) % 3;
+            if (in & (B_UP | B_DOWN)) u.sel = !u.sel;
             if ((in & B_A) && u.sel == 0) { netplay_room_connect(u.name); u.screen = S_CONNECT; }
-            if ((in & B_A) && u.sel == 2) done = 1;
-            if (((in & B_A) && u.sel == 1) || (in & (B_Y | B_X))) {
-                snprintf(u.sedit, sizeof u.sedit, "%s", u.server);
-                u.pos = (int)strlen(u.sedit);
-                u.screen = S_SERVER;
-                u.back_to = S_FAIL;
-                video_text_mode(1);
-            }
+            if ((in & B_A) && u.sel == 1) done = 1;
             if (in & B_B) done = 1;
             break;
         case S_SERVER: {
@@ -578,7 +653,8 @@ static void online_run(void) {
                 if (u.back_to < 0) done = 1;
                 else { u.screen = u.back_to; u.sel = u.back_to == S_FAIL ? 1 : 5; }
             }
-            if ((in & B_A) && u.sedit[0]) {
+            if (in & B_A) {
+                if (!u.sedit[0]) snprintf(u.sedit, sizeof u.sedit, "%s", netplay_room_default_server()); /* empty: the game's own */
                 video_text_mode(0);
                 snprintf(u.server, sizeof u.server, "%s", u.sedit);
                 save_cfg(u.name, u.server);
@@ -598,14 +674,7 @@ static void online_run(void) {
                 else if (u.sel == 1) { netplay_room_list(); listed_at = SDL_GetTicks(); u.screen = S_BROWSE; u.sel = 0; }
                 else if (u.sel == 2) { u.screen = S_CREATE; u.sel = 0; }
                 else if (u.sel == 3) { memset(u.code, 0, sizeof u.code); u.pos = 0; u.screen = S_CODE; video_text_mode(1); }
-                else if (u.sel == 4) { snprintf(u.edit, sizeof u.edit, "%s", u.name); u.pos = 0; u.screen = S_NAME; video_text_mode(1); }
-                else {
-                    snprintf(u.sedit, sizeof u.sedit, "%s", u.server);
-                    u.pos = (int)strlen(u.sedit);
-                    u.screen = S_SERVER;
-                    u.back_to = S_HOME;
-                    video_text_mode(1);
-                }
+                else { snprintf(u.edit, sizeof u.edit, "%s", u.name); u.pos = 0; u.screen = S_NAME; video_text_mode(1); }
             }
             break;
         case S_BROWSE:
@@ -749,13 +818,19 @@ static uint32_t pad_bits(const PadState *p) {
 
 /* port 1 of PADRead's status (before netplay): the Online row's moves and A taken out of the game's input */
 void online_pads(uint32_t status) {
-    static int enabled = -1; /* hidden for now: SFA_ONLINE=1 shows the row */
-    if (enabled < 0) enabled = getenv("SFA_ONLINE") && atoi(getenv("SFA_ONLINE")) != 0;
+    static int enabled = -1; /* SFA_ONLINE=0 hides the row */
+    if (enabled < 0) enabled = !(getenv("SFA_ONLINE") && atoi(getenv("SFA_ONLINE")) == 0);
     if (!enabled) return;
     g_pad_calls++;
     static int set_up;
     if (!set_up) { set_up = 1; video_frame_overlay(draw_row); }
     if (g_netplay) return;
+    if (netplay_back_ready()) { /* back from a match (netplay.c): the Online menu again */
+        online_run();
+        PadState now;
+        video_get_pad(0, &now);
+        g_hold |= pad_bits(&now) & (B_A | B_B | B_START);
+    }
     PadState p = {0};
     p.buttons = rd16(status);
     p.stick_x = (int8_t)rd8(status + 2);

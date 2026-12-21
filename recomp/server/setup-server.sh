@@ -1,6 +1,6 @@
 #!/bin/sh
-# setup-server.sh - installs the online room server on a Linux server (made for an Oracle Cloud Always Free
-# Ubuntu instance; any Debian/Ubuntu or Oracle Linux with systemd works) and keeps it running.
+# setup-server.sh - installs the online room server on a Linux server (any Debian/Ubuntu or Oracle Linux
+# with systemd; the project's runs on a Vultr Ubuntu 24.04 server) and keeps it running.
 #
 # Copy this file and room_server.py to the server (same folder), then run:   sudo sh setup-server.sh
 # Running it again updates the server to the room_server.py next to it and restarts it.
@@ -107,7 +107,7 @@ if [ "${SFA_DRY_RUN:-}" != 1 ]; then
     sleep 2
     if systemctl is-active --quiet sfa-rooms; then
         echo "The room server is running on port $PORT."
-        echo "In the game, enter this server's public IP address (shown on its page in the Oracle console)."
+        echo "In the game (Online > Room server), enter this server's public IP address (shown on its page in the cloud console)."
         echo "Its log:  sudo journalctl -u sfa-rooms -f"
     else
         echo "The service didn't start; its log:" >&2
