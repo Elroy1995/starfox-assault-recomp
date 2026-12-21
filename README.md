@@ -6,6 +6,7 @@
   <a href="https://github.com/Elroy1995/starfox-assault-recomp/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Elroy1995/starfox-assault-recomp?style=for-the-badge&color=3b82f6&label=release"></a>
   <a href="https://github.com/Elroy1995/starfox-assault-recomp/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Elroy1995/starfox-assault-recomp/total?style=for-the-badge&color=6366f1"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Steam%20Deck-0ea5e9?style=for-the-badge">
+  <a href="https://discord.gg/gUhp9wJ5DJ"><img alt="Discord" src="https://img.shields.io/badge/discord-join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -16,6 +17,7 @@
 
 <p align="center">
   <a href="https://github.com/Elroy1995/starfox-assault-recomp/releases/latest"><b>⬇ Download</b></a> ·
+  <a href="https://discord.gg/gUhp9wJ5DJ"><b>💬 Discord</b></a> ·
   <a href="#-getting-started">Getting started</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-controls">Controls</a> ·
@@ -39,6 +41,8 @@
 > - 🚪 **Leave any time:** leaving takes you back to the Online menu while the others keep playing
 >
 > **[Download the latest release](https://github.com/Elroy1995/starfox-assault-recomp/releases/latest)**, or let the start screen update your game for you.
+>
+> 💬 **Looking for players?** Join the **[Discord](https://discord.gg/gUhp9wJ5DJ)** to find a match, share room codes and get help.
 
 > [!IMPORTANT]
 > This project contains **no game files**. You need your own copy of *Star Fox: Assault* (USA, `GF7E01`) as a disc image.
