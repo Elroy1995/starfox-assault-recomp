@@ -25,6 +25,18 @@
   <a href="#-building-from-source">Building</a>
 </p>
 
+> [!TIP]
+> ## 💬 THE DISCORD IS OPEN: COME PLAY TOGETHER!
+>
+> VS Online is more fun with a full room. Join the community to find people to play with:
+>
+> - 🎮 **Find a match:** see who's up for a game and share private room codes in **#find-a-match**
+> - 🔊 **Voice chat:** talk while you play in the **VS Match** channel
+> - 🛠️ **Get help:** setup questions, bug reports and mods each have their own channel
+> - 📢 **Hear it first:** new releases and what's coming next
+>
+> ### 👉 [Join the Discord](https://discord.gg/gUhp9wJ5DJ)
+
 > [!NOTE]
 > ## 🌐 VS ONLINE IS HERE! (BETA)
 >
@@ -41,8 +53,6 @@
 > - 🚪 **Leave any time:** leaving takes you back to the Online menu while the others keep playing
 >
 > **[Download the latest release](https://github.com/Elroy1995/starfox-assault-recomp/releases/latest)**, or let the start screen update your game for you.
->
-> 💬 **Looking for players?** Join the **[Discord](https://discord.gg/gUhp9wJ5DJ)** to find a match, share room codes and get help.
 
 > [!IMPORTANT]
 > This project contains **no game files**. You need your own copy of *Star Fox: Assault* (USA, `GF7E01`) as a disc image.
