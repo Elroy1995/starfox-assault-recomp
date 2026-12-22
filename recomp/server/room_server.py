@@ -23,10 +23,33 @@ import struct
 import time
 
 # game messages (netplay.c), passed between a started room's players
-GAME_TYPES = {1, 2, 3, 4, 5, 7}  # 7: MSG_STATS
+GAME_TYPES = {1, 2, 3, 4, 5, 7, 8}  # 7: MSG_STATS, 8: MSG_LAG
 MSG_SETTINGS, MSG_FILE, MSG_START = 3, 4, 5
-MSG_GONE = 6  # (to the games) the player in slot [0] left the match
+MSG_GONE = 6  # (to the games) the player in slot [0] left the match ([1]: taken out, a CAUSE_)
 MSG_STATS = 7  # (from a game) how it's running, a line for the log
+MSG_LAG = 8    # (from a game) ms it waited on each slot in the last second, 4 x uint16; (to a game) [1, cause]: you're
+               # taken out, or [2, cause, slot, name...]: the match is waiting on that player
+CAUSE_PING, CAUSE_SPEED = 1, 2  # a slow connection, or a computer that can't keep up
+MAX_DELAY = 8  # input delay cap (frames): one slow connection mustn't make everyone's controls heavy
+# a player whose late inputs keep the others waiting this long (ms, in the last LAG_WINDOW_S) is taken out
+LAG_LIMIT_MS = 3000
+LAG_WINDOW_S = 10
+LAG_GRACE_S = 15   # not in the match's first seconds (the games load the stage, everyone may wait)
+SLOW_PING_MS = 250
+LAG_WARN_S = 30    # private rooms only warn (friends decide for themselves): at most this often
+MATCH_SPLIT_MS = 250  # Quick Match keeps players under this apart from those over it
+
+
+def live_rtt_ms(c):
+    """a connection's round trip as the operating system measures it (Linux; 0 elsewhere): the games in a match
+    aren't pinged, and a connection can get worse after the room's pings were taken"""
+    try:
+        import socket
+        sock = c.writer.get_extra_info("socket")
+        info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        return struct.unpack_from("I", info, 68)[0] // 1000  # tcpi_rtt, microseconds
+    except Exception:
+        return 0
 # lobby
 L_HELLO, L_LIST, L_ROOMS, L_CREATE, L_JOIN, L_QUICK = 16, 17, 18, 19, 20, 21
 L_STATE, L_START, L_KICK, L_LEAVE, L_ERROR, L_KICKED = 22, 23, 24, 25, 26, 27
@@ -79,6 +102,7 @@ class Client:
         self.ping_sent = 0.0
         self.pings = []  # the last few round trips: ping_ms is their median, so one Wi-Fi spike doesn't count
         self.closed = False
+        self.lag_ok = False  # its game sends MSG_LAG: it also reads the longer MSG_GONE (0.2.31 and later)
 
     async def send(self, mtype, body=b""):
         if self.closed:
@@ -122,6 +146,10 @@ class Room:
         self.slots = []         # the restarted games, by slot
         self.delay = 4
         self.created = time.time()
+        self.started_at = 0.0
+        self.lobby_pings = []   # by slot, measured in the room before the start (restarted games aren't pinged)
+        self.lag = []           # (time, reporter slot, [ms waited on slot 0..3])
+        self.lag_warned = -1e9
         self.setup_bytes = 0
 
     def open(self):
@@ -154,7 +182,64 @@ class Server:
         for p in list(room.players):
             await p.send(L_STATE, room.state(p))
 
-    async def leave_room(self, c, kicked=False):
+    async def lag_report(self, room, c, body):
+        """MSG_LAG: how long this game waited on each player's input in the last second. A player the others keep
+        waiting on (a slow connection, or a computer that can't keep up) is taken out so the rest play on smoothly.
+        Not in a private room, nor with two players: there everyone is only told who the match is waiting on."""
+        c.lag_ok = True
+        if len(body) < 8 or c not in room.players:
+            return
+        now = time.monotonic()
+        me = room.slots.index(c) if c in room.slots else room.players.index(c)
+        waited = list(struct.unpack(">4H", body[:8]))
+        room.lag = [e for e in room.lag if now - e[0] < LAG_WINDOW_S] + [(now, me, waited)]
+        if now - room.started_at < LAG_GRACE_S:
+            return
+        playing = {(room.slots.index(p) if p in room.slots else room.players.index(p)): p for p in room.players}
+        if len(playing) < 2:
+            return
+        warn_only = not room.public or len(playing) < 3
+        if warn_only and now - room.lag_warned < LAG_WARN_S:
+            return
+        def ping(slot):
+            lobby = room.lobby_pings[slot] if slot < len(room.lobby_pings) else 0
+            return max(lobby, live_rtt_ms(playing[slot]))
+        # caused[x]: the most any other player waited on x in the window; waits[x]: what x itself waited
+        caused, waits = {}, {}
+        for slot in playing:
+            per_reporter = {}
+            for t, r, w in room.lag:
+                if r != slot and r in playing:
+                    per_reporter[r] = per_reporter.get(r, 0) + w[slot]
+            caused[slot] = max(per_reporter.values()) if per_reporter else 0
+            waits[slot] = sum(sum(w) for t, r, w in room.lag if r == slot)
+        bad = [x for x in playing if caused[x] > LAG_LIMIT_MS]
+        if not bad:
+            return
+        # two games waiting on each other: the slow connection is the one with the high ping. A game the others wait
+        # on that doesn't wait itself is a computer that can't keep up.
+        bad.sort(key=lambda x: (ping(x), caused[x] - waits[x]), reverse=True)
+        x = bad[0]
+        if not (ping(x) >= SLOW_PING_MS or waits[x] * 2 < caused[x]):
+            return
+        if len(bad) > 1 and ping(x) < 2 * ping(bad[1]) and waits[x] * 2 >= caused[x]:
+            return  # nobody clearly to blame
+        victim = playing[x]
+        cause = CAUSE_PING if ping(x) >= SLOW_PING_MS or waits[x] * 2 >= caused[x] else CAUSE_SPEED
+        if warn_only:
+            log.info("room %s: waiting on %s (player %d): the others waited %d ms on them in %d s (ping %d ms, waited %d ms)",
+                     room.code, victim.name, x + 1, caused[x], LAG_WINDOW_S, ping(x), waits[x])
+            room.lag_warned = now
+            for p in room.players:
+                await p.send(MSG_LAG, bytes([2, cause, x]) + victim.name.encode("ascii", "replace")[:16])
+            return
+        log.info("room %s: %s (player %d) is taken out: the others waited %d ms on them in %d s (ping %d ms, waited %d ms)",
+                 room.code, victim.name, x + 1, caused[x], LAG_WINDOW_S, ping(x), waits[x])
+        room.lag = []
+        await victim.send(MSG_LAG, bytes([1, cause]))
+        await self.leave_room(victim, slow=cause)
+
+    async def leave_room(self, c, kicked=False, slow=0):
         room = c.room
         if not room:
             return
@@ -176,9 +261,10 @@ class Server:
                 self.rooms.pop(room.code, None)
                 log.info("room %s closed", room.code)
                 return
-            data = struct.pack(">BI", MSG_GONE, 1) + bytes([slot])
+            data = struct.pack(">BI", MSG_GONE, 2) + bytes([slot, slow])
+            old = struct.pack(">BI", MSG_GONE, 1) + bytes([slot])  # (0.2.30's games read only this)
             for p in room.players:
-                p.send_nowait(data)
+                p.send_nowait(data if p.lag_ok else old)
             return
         if c in room.players:
             room.players.remove(c)
@@ -227,6 +313,7 @@ class Server:
             room.players = list(room.slots)
             room.launching = False
             room.started = True
+            room.started_at = time.monotonic()
             for i, p in enumerate(room.players):
                 await p.send(L_STARTED, kv(slot=i, players=len(room.players), delay=room.delay))
 
@@ -264,8 +351,13 @@ class Server:
         best = None
         for room in self.rooms.values():
             if room.public and room.open() and room.players[0].version == c.version:
+                # not a room where this player's connection and the room's are far apart (a slow one holds everyone
+                # back): with every ping under SLOW_PING_MS, or everyone over it
+                me_slow = c.ping_ms >= MATCH_SPLIT_MS
+                if c.ping_ms and any((p.ping_ms >= MATCH_SPLIT_MS) != me_slow for p in room.players if p.ping_ms):
+                    continue
                 # the fullest room first (it starts soonest), then the lowest ping
-                key = (-len(room.players), room.players[0].ping_ms)
+                key = (-len(room.players), max(p.ping_ms for p in room.players) + c.ping_ms)
                 if best is None or key < best[0]:
                     best = (key, room)
         if best:
@@ -285,7 +377,9 @@ class Server:
         # an input crosses the server: the sender's half round trip plus the receiver's
         halves = sorted((p.ping_ms / 2.0 for p in room.players), reverse=True)
         worst = halves[0] + halves[1]
-        delay = max(2, min(15, int(worst / frame_ms + 0.999) + 1))
+        # (the games then tune it themselves, each its own, within the same cap)
+        delay = max(2, min(MAX_DELAY, int(worst / frame_ms + 0.999) + 1))
+        room.lobby_pings = [p.ping_ms for p in room.players]
         log.info("room %s starts: %d players, pings %s, input delay %d frames", room.code, len(room.players),
                  [p.ping_ms for p in room.players], delay)
         if fields.get("launch") == "1":
@@ -300,6 +394,7 @@ class Server:
             asyncio.ensure_future(self.launch_timeout(room))
             return
         room.started = True
+        room.started_at = time.monotonic()
         for slot, p in enumerate(room.players):
             await p.send(L_STARTED, kv(slot=slot, players=len(room.players), delay=delay))
 
@@ -307,9 +402,12 @@ class Server:
         room = c.room
         if not room or not room.started:
             return
+        if mtype == MSG_LAG:
+            await self.lag_report(room, c, body)
+            return
         if mtype == MSG_STATS:  # just for the log
-            text = "".join(ch for ch in body[:200].decode("ascii", "replace") if ch.isprintable())
-            log.info("room %s: %s: %s", room.code, c.name, text)
+            text = "".join(ch for ch in body[:260].decode("ascii", "replace") if ch.isprintable())
+            log.info("room %s: %s: %s; ping %d ms", room.code, c.name, text, live_rtt_ms(c))
             return
         slot = room.players.index(c)
         if mtype in (MSG_SETTINGS, MSG_FILE, MSG_START):
@@ -350,8 +448,12 @@ class Server:
         elif mtype == L_PONG:
             if c.ping_sent:
                 c.pings = (c.pings + [int((time.monotonic() - c.ping_sent) * 1000)])[-7:]
+                old = c.ping_ms
                 c.ping_ms = sorted(c.pings)[len(c.pings) // 2]
                 c.ping_sent = 0.0
+                room = c.room
+                if room and not room.started and not room.launching and abs(c.ping_ms - old) >= 10:
+                    await self.broadcast_state(room)  # the room screen shows everyone's ping
         elif mtype == L_LIST:
             lines = [r.line() for r in self.rooms.values() if r.public and r.open() and r.players[0].version == c.version]
             lines.sort(key=lambda l: int(l.rsplit("ping=", 1)[1]))

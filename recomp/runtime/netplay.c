@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <math.h>
 #include <SDL.h>
 #include "ppc.h"
 #include "runtime.h"
@@ -56,7 +57,8 @@ typedef int sock_t;
 
 enum { MSG_INPUT = 1, MSG_HASH = 2, MSG_SETTINGS = 3, MSG_FILE = 4, MSG_START = 5,
        MSG_GONE = 6 /* (from a room server) player [0] left the match */,
-       MSG_STATS = 7 /* (to a room server, for its log) how this game is running: a line of text */ };
+       MSG_STATS = 7 /* (to a room server, for its log) how this game is running: a line of text */,
+       MSG_LAG = 8 /* (to a room server) who this game waited on; (from it) this game is taken out: too slow */ };
 
 int g_netplay;           /* 1 while a netplay session runs */
 /* The seamless start (a game restarted from a room): every copy boots and presses its own way through the
@@ -928,11 +930,12 @@ static void store(uint32_t frame, int port, const uint8_t *pad) {
     if (frame + 1 > g_last_in[port]) g_last_in[port] = frame + 1;
 }
 
-static void broadcast_input(uint32_t frame, int port, const uint8_t *pad, int except) {
-    uint8_t m[17];
+static void broadcast_input(uint32_t frame, int port, const uint8_t *pad, int except, int delay) {
+    uint8_t m[18];
     put32(m, frame);
     m[4] = (uint8_t)port;
     memcpy(m + 5, pad, 12);
+    m[17] = (uint8_t)delay; /* how far ahead its sender sends: the margins are measured without it */
     if (g_host && !g_relay) {
         for (int p = 1; p < g_players; p++)
             if (p != except && g_peer[p] != BAD_SOCK) send_msg(g_peer[p], MSG_INPUT, m, sizeof m);
@@ -983,6 +986,46 @@ static double g_my_margin = -99;  /* the average sent with the last hash */
 static double g_their_margin[4] = {-99, -99, -99, -99};
 static double g_slow;             /* seconds still to lose (spread over the next frames) */
 static double g_slowed;           /* (log) seconds lost since the last report */
+/* ---- the input delay, each game its own ---------------------------------------------------------------------
+ * A game sends its controller for frame f + delay, so it reaches the others before they need it. The room server
+ * picks the first delay from the pings (at most DELAY_MAX); then each game tunes its own from the margins it
+ * measures, the time an input takes between two games being about the same both ways: up at once when inputs run
+ * late, down a frame at a time when there's room. Each frame's input is still sent exactly once (a frame skipped
+ * on the way up gets the same buttons again, one on the way down is dropped), so every game uses the same. */
+#define DELAY_MAX 8
+#define DELAY_MIN 2
+static uint32_t g_sent_to;            /* the next frame this game hasn't sent its input for */
+static double g_pm[4][64];            /* margins of each port's inputs this second */
+static int g_pm_n[4];
+static int g_delay_down;              /* seconds in a row there was room for a lower delay */
+static uint32_t g_delay_changes;      /* (log) */
+static void margin_sample(int port, double m) {
+    if (g_pm_n[port] < 64) g_pm[port][g_pm_n[port]++] = m;
+}
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+static void tune_delay(void) { /* once a second */
+    double worst = 99;
+    int any = 0;
+    for (int p = 0; p < g_players; p++) {
+        if (p == g_me || g_gone[p] || g_pm_n[p] < 8) { g_pm_n[p] = 0; continue; }
+        qsort(g_pm[p], (size_t)g_pm_n[p], sizeof(double), cmp_double);
+        double m = g_pm[p][g_pm_n[p] / 20]; /* about the slowest 5% (one spike doesn't count) */
+        if (m < worst) worst = m;
+        any = 1;
+        g_pm_n[p] = 0;
+    }
+    if (!any || getenv("SFA_DELAY_FIXED")) return;
+    int want = (int)ceil(1.5 - worst); /* a frame and a half of slack once it's here */
+    if (want < DELAY_MIN) want = DELAY_MIN;
+    if (want > DELAY_MAX) want = DELAY_MAX;
+    if (want > g_delay) { g_delay = want; g_delay_down = 0; g_delay_changes++; }
+    else if (want < g_delay) { if (++g_delay_down >= 3) { g_delay--; g_delay_down = 0; g_delay_changes++; } }
+    else g_delay_down = 0;
+}
+
 static void sync_check(int from) {
     if (g_my_margin < -90 || g_their_margin[from] < -90) return;
     double ahead = (g_their_margin[from] - g_my_margin) / 2; /* frames this game is ahead of theirs */
@@ -993,18 +1036,24 @@ static void sync_check(int from) {
     }
 }
 
+static void leave_match(void);
 /* Read and handle one message from socket s (index i). Returns -1 when the connection is gone. */
 static int pump_one(int i) {
     int type;
     uint32_t len;
     uint8_t *b = recv_msg(g_peer[i], &type, &len);
     if (!b) return -1;
-    if (type == MSG_INPUT && len == 17) {
+    if (type == MSG_INPUT && (len == 17 || len == 18)) {
         uint32_t frame = get32(b);
-        int port = b[4] & 3;
+        int port = b[4] & 3, d = len == 18 ? b[17] : g_delay;
         store(frame, port, b + 5);
-        if (port != g_me) { g_margin_sum += (double)(int32_t)(frame - g_need); g_margin_n++; }
-        if (g_host && !g_relay) broadcast_input(frame, port, b + 5, i); /* relay to the other joiners */
+        if (port != g_me) {
+            double m = (double)(int32_t)(frame - (uint32_t)d - g_need); /* their frame, less ours, when it got here */
+            g_margin_sum += m;
+            g_margin_n++;
+            margin_sample(port, m);
+        }
+        if (g_host && !g_relay) broadcast_input(frame, port, b + 5, i, d); /* relay to the other joiners */
     } else if (type == MSG_HASH && (len == 13 || len == 15)) {
         uint32_t frame = get32(b);
         uint64_t h = (uint64_t)get32(b + 4) << 32 | get32(b + 8);
@@ -1018,17 +1067,44 @@ static int pump_one(int i) {
             for (int p = 1; p < g_players; p++)
                 if (p != i && g_peer[p] != BAD_SOCK) send_msg(g_peer[p], MSG_HASH, b, len);
         }
-    } else if (type == MSG_GONE && len == 1 && (b[0] & 3) != g_me && !g_gone[b[0] & 3]) {
+    } else if (type == MSG_LAG && len >= 3 && b[0] == 2 && g_relay) { /* a private room: who the match is waiting on */
+        int port = b[2] & 3, pc = b[1] == 2;
+        char who[40], t[160];
+        snprintf(who, sizeof who, "%.*s", (int)(len - 3 > 16 ? 16 : len - 3), (const char *)b + 3);
+        if (port == g_me)
+            snprintf(t, sizeof t, pc ? "Your game can't keep up and slows the match down. A lower resolution may help."
+                                     : "Your connection is slowing the match down.");
+        else
+            snprintf(t, sizeof t, "Waiting on %s (player %d): %s.", who, port + 1, pc ? "their game can't keep up" : "their connection is slow");
+        printf("[netplay] %s\n", t);
+        fflush(stdout);
+        video_toast(t);
+    } else if (type == MSG_LAG && len >= 1 && b[0] == 1 && g_relay) { /* the room server took this game out: too slow */
+        printf("[netplay] taken out of the match: the others kept waiting on this game\n");
+        fflush(stdout);
+        SDL_setenv("SFA_ROOM_NOTE", len >= 2 && b[1] == 2 ? "Your game ran too slowly for that match, so you were taken out. Try a lower resolution."
+                                                          : "Your connection was too slow for that match, so you were taken out of it.", 1);
+        free(b);
+        leave_match();
+        return -1;
+    } else if (type == MSG_GONE && (len == 1 || len == 2) && (b[0] & 3) != g_me && !g_gone[b[0] & 3]) {
+        int slow = len == 2 ? b[1] : 0; /* 1: their connection, 2: their computer */
+        const char *why = slow == 2 ? "game couldn't keep up" : "connection was too slow";
         int port = b[0] & 3, left = 0;
         g_gone[port] = 1;
         g_gone_from[port] = g_last_in[port];
         for (int p = 0; p < g_players; p++) if (p != g_me && !g_gone[p]) left++;
-        printf("[netplay] player %d left the match (idle from frame %u)\n", port + 1, g_gone_from[port]);
+        printf("[netplay] player %d %s (idle from frame %u)\n", port + 1, slow ? "was taken out (too slow)" : "left the match",
+               g_gone_from[port]);
         fflush(stdout);
         char t[160];
         int owner = 0;
         while (owner < g_players - 1 && g_gone[owner]) owner++;
-        if (!left)
+        if (slow && left)
+            snprintf(t, sizeof t, "Player %d's %s: they were taken out so the match runs smoothly.", port + 1, why);
+        else if (slow)
+            snprintf(t, sizeof t, "Player %d's %s: they were taken out. You're the only one here.", port + 1, why);
+        else if (!left)
             snprintf(t, sizeof t, "Player %d left the match: you're the only one here. Back / View (Esc) or holding Start leaves too.", port + 1);
         else if (port < owner && owner == g_me)
             snprintf(t, sizeof t, "Player %d (the host) left the match: you're the host now.", port + 1);
@@ -1066,20 +1142,26 @@ static void drain(void) {
 static uint32_t g_waits;      /* (log) frames that had to wait, */
 static double g_waited;       /* for this long in all, */
 static double g_waited_most;  /* the longest, since the last report */
+static double g_waited_on[4]; /* this second's waits, by the player whose input came last (MSG_LAG) */
 void det_pace_shift(double s); /* threads.c */
 static double now_sec(void) { return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency(); }
+/* frames the game has been steadily in a match or at the menus (not loading a stage) */
+static uint32_t g_match_frames;
+static uint32_t in_match_for(void) { return g_match_frames; }
 static void wait_for(uint32_t frame, int secs) {
     double t0 = now_sec();
+    int last = -1;
     for (;;) {
         int missing = 0;
         for (int p = 0; p < g_players; p++)
-            if (g_have[frame % RING][p] != frame + 1 && !(g_gone[p] && frame >= g_gone_from[p])) missing = 1;
+            if (g_have[frame % RING][p] != frame + 1 && !(g_gone[p] && frame >= g_gone_from[p])) { missing = 1; last = p; }
         if (!missing || g_lost) {
             double w = now_sec() - t0;
             if (w > 0.001 && frame > 0) {
                 g_waits++;
                 g_waited += w;
                 if (w > g_waited_most) g_waited_most = w;
+                if (last >= 0 && in_match_for() > 120) g_waited_on[last] += w; /* (not while a stage loads) */
             }
             return;
         }
@@ -1282,15 +1364,26 @@ void netplay_pads(uint32_t status) {
     if (leave_at && g_frame == (uint32_t)leave_at) leave_match();
     leave_pads(local);
     uint32_t f = g_frame++;
-    if (!g_lost) {
-        store(f + (uint32_t)g_delay, g_me, local);
-        broadcast_input(f + (uint32_t)g_delay, g_me, local, -1);
+    static int first_delay = -1;
+    if (first_delay < 0) { first_delay = g_delay; g_sent_to = (uint32_t)g_delay; }
+    if (!g_lost) { /* this frame's controller goes out for f + delay, and for any frames a higher delay skipped */
+        for (uint32_t t = g_sent_to; t <= f + (uint32_t)g_delay; t++) {
+            store(t, g_me, local);
+            broadcast_input(t, g_me, local, -1, g_delay);
+        }
+        if (f + (uint32_t)g_delay + 1 > g_sent_to) g_sent_to = f + (uint32_t)g_delay + 1;
     }
-    if (f < (uint32_t)g_delay) { /* the first frames: nobody has pressed anything yet */
+    if (f < (uint32_t)first_delay) { /* the first frames: nobody has pressed anything yet (the room's first delay) */
         uint8_t idle[12] = {0};
         for (int p = 0; p < g_players; p++) store(f, p, idle);
     }
     g_need = f;
+    { /* a match running (22) or the menus (6): not a stage loading, where a slower disk makes the others wait */
+        extern uint32_t g_game_state;
+        static uint32_t last_state;
+        g_match_frames = (g_game_state == 22 || g_game_state == 6) && g_game_state == last_state ? g_match_frames + 1 : 0;
+        last_state = g_game_state;
+    }
     drain();
     if (g_slow > 0) { /* time sync: this game is ahead, lose a little time each frame */
         double s = g_slow < 0.0015 ? g_slow : 0.0015;
@@ -1309,14 +1402,19 @@ void netplay_pads(uint32_t status) {
     if (f % 600 == 599) { /* (log) how much this machine waited for the others: stutter, if it's a lot */
         static double t_last;
         double t = now_sec(), fps = t_last > 0 ? 600 / (t - t_last) : 0;
+        /* this machine's own work per frame: the time not spent waiting on others or for the next frame. Near the
+         * frame's length (16.7 ms), it's the machine that can't keep up, not the connection */
+        extern double g_det_slept;
+        double busy = t_last > 0 ? (t - t_last - g_waited - g_det_slept) / 600 * 1000 : 0;
+        g_det_slept = 0;
         t_last = t;
-        char line[200];
+        char line[240];
         snprintf(line, sizeof line, "%.1f fps; waited on %u frames, %.0f ms in all, longest %.0f ms; margin %.1f frames here, %.1f there; "
-                 "slowed %.0f ms", fps, g_waits, g_waited * 1000, g_waited_most * 1000, g_my_margin,
-                 g_their_margin[g_me == 0 ? 1 : 0], g_slowed * 1000);
+                 "slowed %.0f ms; delay %d (%u changes); busy %.1f ms/frame", fps, g_waits, g_waited * 1000, g_waited_most * 1000, g_my_margin,
+                 g_their_margin[g_me == 0 ? 1 : 0], g_slowed * 1000, g_delay, g_delay_changes, busy);
         printf("[netplay] last 10 s: %s\n", line);
         if (g_relay && !g_lost) { /* the room server logs it: how a match ran, on every machine */
-            char m[220];
+            char m[270];
             int n = snprintf(m, sizeof m, "player %d, %s: %s", g_me + 1,
 #ifdef _WIN32
                              "Windows",
@@ -1372,6 +1470,18 @@ void netplay_pads(uint32_t status) {
         put32(m + 4, (uint32_t)(h >> 32));
         put32(m + 8, (uint32_t)h);
         m[12] = (uint8_t)g_me;
+        tune_delay();
+        if (g_relay) { /* the room server: who this game waited on this second (it takes out a player who stalls all) */
+            uint8_t lag[8];
+            for (int p = 0; p < 4; p++) {
+                double ms = g_waited_on[p] * 1000;
+                uint16_t v = (uint16_t)(ms > 65000 ? 65000 : ms);
+                lag[p * 2] = (uint8_t)(v >> 8);
+                lag[p * 2 + 1] = (uint8_t)v;
+                g_waited_on[p] = 0;
+            }
+            send_msg(g_peer[0], MSG_LAG, lag, sizeof lag);
+        }
         if (g_margin_n) { /* time sync: this second's average margin */
             g_my_margin = g_margin_sum / g_margin_n;
             g_margin_sum = 0;

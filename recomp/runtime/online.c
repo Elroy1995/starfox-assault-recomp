@@ -375,6 +375,10 @@ static void draw_online(int ww, int wh) {
     rgb(faint, 115, 128, 158, 1);
     rgb(warn, 255, 150, 90, 1);
     rgb(good, 120, 220, 150, 1);
+    float okay[4], bad[4]; /* a ping's color: good under 100 ms, okay under 250, bad above (it slows a match down) */
+    rgb(okay, 240, 210, 100, 1);
+    rgb(bad, 255, 95, 95, 1);
+#define PING_COLOR(ms) ((ms) <= 0 ? muted : (ms) < 100 ? good : (ms) < 250 ? okay : bad)
     vui_rect(0, 0, (float)ww, (float)wh, dim);
     float pw = 900 * s, ph = 540 * s, px = cx - pw / 2, py = wh / 2.0f - ph / 2;
     vui_rect(px, py, pw, ph, panel);
@@ -451,8 +455,12 @@ static void draw_online(int ww, int wh) {
             vui_rect(lx, y, lw, rh, on ? accent : card);
             snprintf(line, sizeof line, "%s's room", r->host);
             vui_text(line, lx + 22 * s, y + rh / 2 - 14 * s, 26 * s, white, on);
-            snprintf(line, sizeof line, "%d / %d players     ~%d ms", r->players, r->max, r->ping + u.nr.my_ping);
-            vui_text(line, lx + lw - 22 * s - vui_text_w(line, 19 * s), y + rh / 2 - 10 * s, 19 * s, on ? white : muted, 0);
+            snprintf(line, sizeof line, "%d / %d players     ", r->players, r->max);
+            char pms[32];
+            snprintf(pms, sizeof pms, "~%d ms", r->ping + u.nr.my_ping);
+            float pw2 = vui_text_w(pms, 19 * s), x2 = lx + lw - 22 * s - pw2;
+            vui_text(pms, x2, y + rh / 2 - 10 * s, 19 * s, PING_COLOR(r->ping + u.nr.my_ping), 0);
+            vui_text(line, x2 - vui_text_w(line, 19 * s), y + rh / 2 - 10 * s, 19 * s, on ? white : muted, 0);
         }
         help = "A  join        B  back";
         break;
@@ -534,10 +542,13 @@ static void draw_online(int ww, int wh) {
             if (i < u.nr.n) {
                 snprintf(line, sizeof line, "%d.  %s%s", i + 1, u.nr.names[i], i == u.nr.slot ? "  (you)" : "");
                 vui_text(line, lx + 22 * s, y + rh / 2 - 14 * s, 26 * s, white, i == u.nr.slot);
-                if (i == 0) snprintf(line, sizeof line, "host   %d ms", u.nr.pings[i]);
-                else if (on) snprintf(line, sizeof line, "A  remove from the room");
-                else snprintf(line, sizeof line, "%d ms", u.nr.pings[i]);
-                vui_text(line, lx + lw - 22 * s - vui_text_w(line, 19 * s), y + rh / 2 - 10 * s, 19 * s, on ? white : muted, 0);
+                int pm = u.nr.pings[i];
+                if (on) snprintf(line, sizeof line, "A  remove from the room");
+                else if (pm >= 250) snprintf(line, sizeof line, "%sslow connection   %d ms", i == 0 ? "host   " : "", pm);
+                else if (pm > 0) snprintf(line, sizeof line, "%s%d ms", i == 0 ? "host   " : "", pm);
+                else snprintf(line, sizeof line, "%s...", i == 0 ? "host   " : "");
+                vui_text(line, lx + lw - 22 * s - vui_text_w(line, 19 * s), y + rh / 2 - 10 * s, 19 * s,
+                         on ? white : PING_COLOR(pm), 0);
             } else {
                 vui_text("Waiting for a player...", lx + 22 * s, y + rh / 2 - 12 * s, 22 * s, faint, 0);
             }
@@ -572,6 +583,12 @@ static void online_run(void) {
     u.pub = 1;
     u.maxp = 4;
     u.screen = S_CONNECT;
+    const char *note = getenv("SFA_ROOM_NOTE"); /* netplay.c: why the last match ended for this game */
+    if (note && *note) {
+        ui_msg(&u, note);
+        u.msg_until = SDL_GetTicks() + 9000;
+        SDL_setenv("SFA_ROOM_NOTE", "", 1);
+    }
     unsigned seen_err = 0;
     Uint32 listed_at = 0, started_at = 0;
     if (u.server[0]) {

@@ -653,12 +653,13 @@ static uint64_t ref_v;
 /* netplay.c: the game just waited `s` seconds for the other players' input. Those are gone for good: don't run
  * the next frames faster to make them up, or this machine is soon ahead again and waits again (stutter). */
 void det_pace_shift(double s) { if (ref_host != 0) ref_host += s; }
+double g_det_slept; /* (netplay.c's log) seconds slept here: time this machine had to spare */
 static void det_pace(void) { /* keep g_vtime from running ahead of the real clock */
     if (g_det_fast) { ref_host = 0; return; } /* (and the clock starts afresh after it) */
     double h = now_s();
     if (ref_host == 0) { ref_host = h; ref_v = g_vtime; return; }
     double target = ref_host + (double)(g_vtime - ref_v) / 40500000.0;
-    if (target - h > 0.002) rt_sleep_us((unsigned)((target - h) * 1e6));
+    if (target - h > 0.002) { rt_sleep_us((unsigned)((target - h) * 1e6)); g_det_slept += now_s() - h; }
     else if (h - target > 0.25) { ref_host = h; ref_v = g_vtime; } /* far behind (a slow stretch): don't rush */
 }
 
