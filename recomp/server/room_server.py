@@ -23,7 +23,10 @@ import struct
 import time
 
 # game messages (netplay.c), passed between a started room's players
-GAME_TYPES = {1, 2, 3, 4, 5, 7, 8}  # 7: MSG_STATS, 8: MSG_LAG
+GAME_TYPES = {1, 2, 3, 4, 5, 7, 8, 10}  # 7: MSG_STATS, 8: MSG_LAG, 10: MSG_TPING
+MSG_INPUT = 1
+MSG_FRAME = 9   # (to the games, timed matches) one frame's inputs for every player: see Timed
+MSG_TPING = 10  # (timed matches) sent back by the game as it is: the round trip
 MSG_SETTINGS, MSG_FILE, MSG_START = 3, 4, 5
 MSG_GONE = 6  # (to the games) the player in slot [0] left the match ([1]: taken out, a CAUSE_)
 MSG_STATS = 7  # (from a game) how it's running, a line for the log
@@ -102,6 +105,7 @@ class Client:
         self.ping_sent = 0.0
         self.pings = []  # the last few round trips: ping_ms is their median, so one Wi-Fi spike doesn't count
         self.closed = False
+        self.timed_ok = False  # its game can play a timed match (0.2.32 and later)
         self.lag_ok = False  # its game sends MSG_LAG: it also reads the longer MSG_GONE (0.2.31 and later)
 
     async def send(self, mtype, body=b""):
@@ -134,6 +138,274 @@ class Client:
         await self.send(L_ERROR, kv(text=text))
 
 
+def percentile(values, q):
+    v = sorted(values)
+    return v[min(len(v) - 1, int(len(v) * q))]
+
+
+class Timed:
+    """A timed match (0.2.32 and later): nobody waits for a late player.
+
+    The server decides every frame's inputs and sends them to all the games as one message (MSG_FRAME), so they stay
+    identical whatever arrives late. Each game says which frame it is at (its progress) with every input. When the
+    game furthest ahead starts frame f, the server closes frame f + lead with what it has: a player whose input isn't
+    here gets their last buttons again (buttons pressed too late still count on the next frame). So the pace is that of
+    the players who keep up; one with a slow connection only feels their own delay, and a game that fell behind has
+    the inputs waiting for it and runs faster until it caught up. `lead` covers the round trip of the players with
+    a normal connection.
+
+    While a stage loads (the games say so: the flag is the same on every copy for the same frame) the frames do wait
+    for everyone, for LOAD_WAIT_S at most, so that a match starts for all at once.
+
+    A computer that can't run the game at full speed falls further and further behind. In a public room with others
+    left to play it's taken out; in a private room or with two players the match slows to its speed instead (hold),
+    until the next stage. A slow connection never does that: it's late by the same amount all the time."""
+
+    LEAD_MIN, LEAD_MAX = 2, 8
+    NORMAL_RTT_MS = 140    # connections slower than this don't raise everyone's lead
+    HOLD_FRAMES = 30       # a silent player's last buttons are held this long, then let go
+    LOAD_WAIT_S = 8.0
+    WARN_S, OUT_S = 3.0, 10.0  # a game this far behind is told; one this far behind for OUT_FOR_S is taken out
+    OUT_FOR_S = 10.0
+    HOLD_BEHIND, HOLD_FOR_S = 90, 2.0  # (private) this many frames later than its connection explains, for this long
+    HOLD_SLACK = 12        # and the frames it's then kept within
+    MAX_BACKLOG = 1 << 20  # bytes waiting to be sent to one game: its connection is as good as gone
+    IDLE = bytes(12)
+
+    def __init__(self, server, room, fps60, lead):
+        n = len(room.players)
+        self.server, self.room, self.n = server, room, n
+        self.fps = 59.94 if fps60 else 29.97
+        self.lead = max(self.LEAD_MIN, min(self.LEAD_MAX, lead))
+        self.clients = list(room.players)
+        self.next = 0                    # the first frame not closed yet
+        self.prog = [-1] * n             # the frame each game is at
+        self.inputs = [{} for _ in range(n)]
+        self.last = [self.IDLE] * n
+        self.pressed = [0] * n           # buttons that came too late: added to the next frame
+        self.missed = [0] * n            # frames in a row without an input
+        self.gone = 0
+        self.settled = {}                # frame -> 0 while loading
+        self.offs = [[] for _ in range(n)]  # a game's frame less the first open one, when its input arrives
+        self.off = [-self.lead] * n
+        self.usual = [0.0] * n           # frames behind the furthest, normally
+        self.forgiven = [False] * n      # not waited for any longer in this load
+        self.blocked = None
+        self.rtts = [[] for _ in range(n)]
+        self.lead_low = 0
+        self.behind_since = [None] * n
+        self.warned = [-1e9] * n
+        self.repeats = [0] * n
+        self.hold = [None] * n           # the most frames this game may be behind now, when the match keeps its pace
+        self.slow_since = [None] * n
+        self.moved = [0.0] * n           # when the game last got on (a frozen one isn't held for)
+        self.begun = False
+        self.task = asyncio.ensure_future(self.ticker())
+
+    def active(self):
+        return [i for i in range(self.n) if not self.gone >> i & 1]
+
+    def got_input(self, slot, body):
+        if len(body) < 23 or self.gone >> slot & 1:
+            return
+        frame, = struct.unpack_from(">I", body, 0)
+        pad, flags = bytes(body[5:17]), body[18]
+        prog, = struct.unpack_from(">I", body, 19)
+        if prog > self.next or frame > self.next + 600:  # (a game can't be past the frames it was sent)
+            return
+        if frame >= self.next:
+            self.inputs[slot][frame] = pad
+        else:  # too late: these are the buttons from now on, and none pressed is lost
+            self.pressed[slot] |= (pad[0] << 8 | pad[1])
+            self.last[slot] = pad
+            self.missed[slot] = 0
+        if prog > self.prog[slot]:
+            if self.hold[slot] is not None:  # close in on it gently: the others run at 3/4 of its speed meanwhile
+                self.hold[slot] = max(self.explained(slot) + self.HOLD_SLACK, self.hold[slot] - 0.25 * (prog - self.prog[slot]))
+            self.moved[slot] = time.monotonic()
+            self.prog[slot] = prog
+            self.settled.setdefault(prog, flags & 1)
+            o = self.offs[slot]
+            o.append(prog - self.next)
+            if len(o) >= 60:
+                self.off[slot] = percentile(o, 0.05)
+                del o[:30]
+        self.pump()
+
+    def explained(self, slot):
+        """frames this game is behind just because of its connection"""
+        return percentile(self.rtts[slot], 0.7) * self.fps / 1000 if self.rtts[slot] else 0
+
+    def held(self, trig):
+        now = time.monotonic()
+        return any(self.hold[i] is not None and trig - self.prog[i] > self.hold[i] and now - self.moved[i] < 1
+                   for i in self.active())
+
+    def pump(self):
+        act = self.active()
+        if not act:
+            return
+        if not self.begun:
+            if any(self.prog[i] < 0 for i in act):
+                return  # the first frame waits for every game
+            self.begun = True
+        ahead = max(self.prog[i] for i in act)
+        while self.next <= ahead + self.lead:
+            trig = self.next - self.lead
+            if trig >= 0 and not self.settled.get(trig, 1):
+                late = [i for i in act if not self.forgiven[i]
+                        and self.prog[i] < trig - 10 - min(90, int(self.usual[i]))]
+                if late:
+                    now = time.monotonic()
+                    if self.blocked is None:
+                        self.blocked = now
+                    if now - self.blocked < self.LOAD_WAIT_S:
+                        return
+                    for i in late:
+                        self.forgiven[i] = True
+                        log.info("room %s: not waiting for player %d's stage any longer", self.room.code, i + 1)
+                self.hold = [None] * self.n
+            elif trig >= 0:
+                self.forgiven = [False] * self.n
+                if self.held(trig):
+                    return
+            self.blocked = None
+            self.close_frame(ahead)
+
+    def close_frame(self, ahead):
+        f = self.next
+        out = bytearray(struct.pack(">IBB", f, self.lead, self.gone))
+        for i in range(self.n):
+            if self.gone >> i & 1:
+                pad = self.IDLE
+            else:
+                pad = self.inputs[i].pop(f, None)
+                if pad is None:
+                    if f >= self.lead:
+                        self.repeats[i] += 1
+                    self.missed[i] += 1
+                    pad = self.last[i] if self.missed[i] <= self.HOLD_FRAMES else self.IDLE
+                else:
+                    self.missed[i] = 0
+                    self.last[i] = pad
+                if self.pressed[i]:
+                    pad = bytes([pad[0] | self.pressed[i] >> 8, pad[1] | self.pressed[i] & 0xFF]) + pad[2:]
+                    self.pressed[i] = 0
+            out += pad + struct.pack(">Hh", min(65535, max(0, ahead - self.prog[i])), max(-32000, min(32000, self.off[i])))
+        self.settled.pop(f - self.lead - 60, None)
+        self.next = f + 1
+        data = struct.pack(">BI", MSG_FRAME, len(out)) + bytes(out)
+        for i in self.active():
+            self.clients[i].send_nowait(data)
+
+    def leave(self, slot, cause):
+        """before the others are told: the frame from which this player's controller is idle"""
+        self.gone |= 1 << slot
+        self.inputs[slot].clear()
+        return self.next
+
+    def got_ping(self, slot, body):
+        if len(body) == 4:
+            ms = (int(time.monotonic() * 1000) - struct.unpack(">I", body)[0]) & 0xFFFFFFFF
+            if ms < 60000:
+                self.rtts[slot] = (self.rtts[slot] + [ms])[-12:]
+
+    def tune_lead(self):
+        """once a second: the lead covers the normal connections' round trips, and a frame and a half more"""
+        normal = []
+        for i in self.active():
+            if len(self.rtts[i]) >= 5:
+                ms = percentile(self.rtts[i], 0.7)
+                if ms <= self.NORMAL_RTT_MS:
+                    normal.append(ms)
+        if not normal:
+            return
+        want = max(self.LEAD_MIN, min(self.LEAD_MAX, int(max(normal) * self.fps / 1000 + 1.5 + 0.999)))
+        if want > self.lead:
+            self.lead += 1
+            self.lead_low = 0
+        elif want < self.lead:
+            self.lead_low += 1
+            if self.lead_low >= 5:
+                self.lead -= 1
+                self.lead_low = 0
+        else:
+            self.lead_low = 0
+
+    async def check_behind(self):
+        now = time.monotonic()
+        act = self.active()
+        ahead = max(self.prog[i] for i in act)
+        steady = self.settled.get(ahead, 1)
+        for i in act:
+            behind = ahead - self.prog[i]
+            if steady and behind < 90:
+                self.usual[i] += (behind - self.usual[i]) * (0.7 if behind > self.usual[i] else 0.1)
+            s = behind / self.fps
+            c = self.clients[i]
+            transport = c.writer.transport if hasattr(c.writer, "transport") else None
+            if transport is not None and transport.get_write_buffer_size() > self.MAX_BACKLOG:
+                log.info("room %s: player %d doesn't read any more", self.room.code, i + 1)
+                await self.server.leave_room(c, slow=CAUSE_PING)
+                c.close()
+                continue
+            cause = CAUSE_PING if self.rtts[i] and percentile(self.rtts[i], 0.5) >= SLOW_PING_MS else CAUSE_SPEED
+            keep = not self.room.public or len(self.active()) < 3  # nobody is taken out here
+            if keep:
+                self.behind_since[i] = None
+                if not steady or self.hold[i] is not None or behind < self.explained(i) + self.HOLD_BEHIND:
+                    self.slow_since[i] = None
+                elif self.slow_since[i] is None:
+                    self.slow_since[i] = now
+                elif now - self.slow_since[i] >= self.HOLD_FOR_S and now - self.moved[i] < 1:
+                    self.hold[i] = float(behind)
+                    log.info("room %s: %s (player %d) can't keep up: the match goes at their speed", self.room.code, c.name, i + 1)
+                    m = bytes([2, CAUSE_SPEED, i]) + c.name.encode("ascii", "replace")[:16]
+                    for k in self.active():
+                        self.clients[k].send_nowait(struct.pack(">BI", MSG_LAG, len(m)) + m)
+                continue
+            if s > self.WARN_S and steady and now - self.warned[i] > LAG_WARN_S:
+                self.warned[i] = now
+                log.info("room %s: %s (player %d) is %.1f s behind the others", self.room.code, c.name, i + 1, s)
+                c.send_nowait(struct.pack(">BI", MSG_LAG, 3) + bytes([2, cause, i]))
+            if s <= self.OUT_S:
+                self.behind_since[i] = None
+            elif self.behind_since[i] is None:
+                self.behind_since[i] = now
+            elif now - self.behind_since[i] > self.OUT_FOR_S:
+                log.info("room %s: %s (player %d) is taken out: %.1f s behind the others", self.room.code, c.name, i + 1, s)
+                c.send_nowait(struct.pack(">BI", MSG_LAG, 2) + bytes([1, cause]))
+                await self.server.leave_room(c, slow=cause)
+
+    async def ticker(self):
+        n = 0
+        try:
+            while self.room.players:
+                await asyncio.sleep(0.1)
+                if not self.begun:
+                    self.pump()
+                    continue
+                n += 1
+                self.pump()  # (a load's wait can run out with nobody sending)
+                if n % 5 == 0:
+                    now = struct.pack(">I", int(time.monotonic() * 1000) & 0xFFFFFFFF)
+                    for i in self.active():
+                        self.clients[i].send_nowait(struct.pack(">BI", MSG_TPING, 4) + now)
+                if n % 10 == 0 and self.active():
+                    self.tune_lead()
+                    await self.check_behind()
+                if n % 300 == 0:
+                    log.info("room %s: frame %d, lead %d; %s", self.room.code, self.next, self.lead, "; ".join(
+                        "player %d: ping %d ms, usually %d behind, %d inputs late" % (
+                            i + 1, percentile(self.rtts[i], 0.5) if self.rtts[i] else 0, self.usual[i], self.repeats[i])
+                        for i in self.active()))
+                    self.repeats = [0] * self.n
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("room %s: the match's clock stopped", self.room.code)
+
+
 class Room:
     def __init__(self, code, public, max_players, host):
         self.code = code
@@ -150,6 +422,8 @@ class Room:
         self.lobby_pings = []   # by slot, measured in the room before the start (restarted games aren't pinged)
         self.lag = []           # (time, reporter slot, [ms waited on slot 0..3])
         self.lag_warned = -1e9
+        self.fps60 = True
+        self.timed = None       # a Timed, when every game knows how
         self.setup_bytes = 0
 
     def open(self):
@@ -253,6 +527,8 @@ class Server:
             # the others play on: their games treat the player's controller as idle from the last input passed on
             # (this message comes after it on every connection, so all the games agree where that is)
             slot = room.slots.index(c) if c in room.slots else room.players.index(c)
+            if room.timed:
+                slot = room.timed.clients.index(c)
             if c in room.players:
                 room.players.remove(c)
             log.info("room %s: %s (player %d) left the match; %d still playing", room.code, c.name, slot + 1,
@@ -260,6 +536,13 @@ class Server:
             if not room.players:
                 self.rooms.pop(room.code, None)
                 log.info("room %s closed", room.code)
+                return
+            if room.timed:
+                frame = room.timed.leave(slot, slow)
+                data = struct.pack(">BI", MSG_GONE, 6) + bytes([slot, slow]) + struct.pack(">I", frame)
+                for p in room.players:
+                    p.send_nowait(data)
+                room.timed.pump()  # (it may have been what a frame waited for)
                 return
             data = struct.pack(">BI", MSG_GONE, 2) + bytes([slot, slow])
             old = struct.pack(">BI", MSG_GONE, 1) + bytes([slot])  # (0.2.30's games read only this)
@@ -314,8 +597,14 @@ class Server:
             room.launching = False
             room.started = True
             room.started_at = time.monotonic()
-            for i, p in enumerate(room.players):
-                await p.send(L_STARTED, kv(slot=i, players=len(room.players), delay=room.delay))
+            await self.send_started(room)
+
+    async def send_started(self, room):
+        timed = all(p.timed_ok for p in room.players)
+        if timed:
+            room.timed = Timed(self, room, room.fps60, room.delay)
+        for i, p in enumerate(list(room.players)):
+            await p.send(L_STARTED, kv(slot=i, players=len(room.players), delay=room.delay, timed=int(timed)))
 
     async def create(self, c, public, max_players):
         if len(self.rooms) >= MAX_ROOMS:
@@ -372,20 +661,20 @@ class Server:
         if len(room.players) < 2:
             await c.error("Wait for at least one more player")
             return
-        fps60 = fields.get("fps60") == "1"
+        fps60 = room.fps60 = fields.get("fps60") == "1"
         frame_ms = 1000.0 / (60 if fps60 else 30)
         # an input crosses the server: the sender's half round trip plus the receiver's
         halves = sorted((p.ping_ms / 2.0 for p in room.players), reverse=True)
         worst = halves[0] + halves[1]
         # (the games then tune it themselves, each its own, within the same cap)
         delay = max(2, min(MAX_DELAY, int(worst / frame_ms + 0.999) + 1))
+        room.delay = delay
         room.lobby_pings = [p.ping_ms for p in room.players]
         log.info("room %s starts: %d players, pings %s, input delay %d frames", room.code, len(room.players),
                  [p.ping_ms for p in room.players], delay)
         if fields.get("launch") == "1":
             # from the game's menu: every game restarts and comes back with a ticket
             room.launching = True
-            room.delay = delay
             room.tokens = [secrets.token_hex(8) for _ in room.players]
             room.slots = [None] * len(room.players)
             for slot, p in enumerate(room.players):
@@ -395,8 +684,7 @@ class Server:
             return
         room.started = True
         room.started_at = time.monotonic()
-        for slot, p in enumerate(room.players):
-            await p.send(L_STARTED, kv(slot=slot, players=len(room.players), delay=delay))
+        await self.send_started(room)
 
     async def game_msg(self, c, mtype, body):
         room = c.room
@@ -408,6 +696,13 @@ class Server:
         if mtype == MSG_STATS:  # just for the log
             text = "".join(ch for ch in body[:260].decode("ascii", "replace") if ch.isprintable())
             log.info("room %s: %s: %s; ping %d ms", room.code, c.name, text, live_rtt_ms(c))
+            return
+        if room.timed and mtype == MSG_INPUT:
+            room.timed.got_input(room.timed.clients.index(c), body)
+            return
+        if mtype == MSG_TPING:
+            if room.timed:
+                room.timed.got_ping(room.timed.clients.index(c), body)
             return
         slot = room.players.index(c)
         if mtype in (MSG_SETTINGS, MSG_FILE, MSG_START):
@@ -421,7 +716,9 @@ class Server:
         for p in room.players:
             if p is not c:
                 p.send_nowait(data)
-        for p in room.players:
+        if room.timed and mtype not in (MSG_SETTINGS, MSG_FILE, MSG_START):
+            return  # never wait for one player's connection
+        for p in list(room.players):
             if p is not c and not p.closed:
                 try:
                     await p.writer.drain()
@@ -439,6 +736,7 @@ class Server:
         if mtype == L_HELLO:
             c.version = f.get("version", "?")[:32]
             c.name = clean_name(f.get("name", "Pilot"))
+            c.timed_ok = f.get("timed") == "1"
             await c.send(L_WELCOME, kv(name=c.name))
             if f.get("ticket"):
                 await self.rejoin(c, f["ticket"])
