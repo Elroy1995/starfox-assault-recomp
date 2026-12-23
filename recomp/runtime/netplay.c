@@ -1049,7 +1049,8 @@ static uint32_t g_t_next;       /* the frames before this one are here */
 static int g_t_lead = 4;        /* how far ahead of the leading game the server closes frames */
 static int g_t_behind;          /* frames this game is behind the leading one, as the server sees it */
 static int g_t_off = 0x7FFF;    /* how early this game's frame f reaches the server (about its worst): f - the first open frame */
-static int g_t_minbuf = 999;    /* the fewest frames waiting here this second */
+static int g_t_minbuf = 999;    /* the fewest frames waiting here this second (-1: one came too late) */
+static int g_t_spare = 255;     /* and in the last whole second, plus 1 (255: not known): the server fits its lead to it */
 static int g_t_creep;           /* 1: lose the spare frames, a little each frame */
 static int g_t_fast;            /* 1: catching up at full speed */
 static uint32_t g_t_fasts;      /* (log) */
@@ -1068,7 +1069,7 @@ static void timed_frame(const uint8_t *b, uint32_t len) {
     g_t_next = f + 1;
 }
 static void timed_send(uint32_t f, const uint8_t *local, int settled) {
-    uint8_t m[23];
+    uint8_t m[24];
     uint32_t to = f + (uint32_t)g_delay, t = g_sent_to <= to ? g_sent_to : to; /* (always one: it also says where this game is) */
     if (to - t > T_DELAY_MAX) t = to - T_DELAY_MAX;
     for (; t <= to; t++) {
@@ -1078,25 +1079,28 @@ static void timed_send(uint32_t f, const uint8_t *local, int settled) {
         m[17] = (uint8_t)g_delay;
         m[18] = (uint8_t)settled;
         put32(m + 19, f);
+        m[23] = (uint8_t)g_t_spare;
         send_msg(g_peer[0], MSG_INPUT, m, sizeof m);
     }
     if (to + 1 > g_sent_to) g_sent_to = to + 1;
 }
 /* once a second: this game's own delay, just enough for its inputs to be at the server in time, and its pace */
+static uint32_t in_match_for(void);
 static void timed_tune(void) {
     static int fast_for; /* (a short catch-up doesn't count; a machine that never catches up needs its delay too) */
     fast_for = g_t_fast ? fast_for + 1 : 0;
     if (g_t_off != 0x7FFF && (fast_for == 0 || fast_for > 3)) {
-        int want = -g_t_off + (g_t_behind > 0 ? 1 : 0);
+        int want = -g_t_off;
         if (want < g_t_lead) want = g_t_lead;
         if (want < DELAY_MIN) want = DELAY_MIN;
         if (want > T_DELAY_MAX) want = T_DELAY_MAX;
         if (want > g_delay) { g_delay = want; g_delay_down = 0; g_delay_changes++; }
-        else if (want < g_delay) { if (++g_delay_down >= 3) { g_delay -= (g_delay - want + 3) / 4; g_delay_changes++; } }
+        else if (want < g_delay) { if (++g_delay_down >= 2) { g_delay -= (g_delay - want + 3) / 4; g_delay_changes++; } }
         else g_delay_down = 0;
     }
     /* behind the others with frames to spare: get closer (never the leading game: it sets everyone's pace) */
     g_t_creep = g_t_behind >= 2 && g_t_minbuf >= 3 && g_t_minbuf < 900;
+    g_t_spare = g_t_fast || g_t_minbuf > 100 || in_match_for() < 180 ? 255 : g_t_minbuf < 0 ? 0 : g_t_minbuf + 1;
     g_t_minbuf = 999;
 }
 void det_pace_shift(double s);
@@ -1314,6 +1318,7 @@ static uint16_t auto_press(uint32_t n /* ms of game time */, int *done) {
         return PRESS(20) ? P_A : 0;
     }
     if (vs && scr == 0x26) return PRESS(30) ? P_A : 0; /* VS Setup: as it is */
+    if (vs && (scr == 0x27 || scr == 0x28)) *done = 1; /* with 3 or 4 players it asks for teams: the host picks */
     if (vs && scr == 0x0C) *done = 1; /* Select Stage */
     return 0;
 }

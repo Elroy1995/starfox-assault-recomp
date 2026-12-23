@@ -49,7 +49,7 @@ typedef struct {
     GxPrimKind kind;
     uint32_t serial;        /* render-state serial (gx.c): equal serial means equal state */
     uint32_t first, count;  /* into the frame's vertex array */
-    uint8_t skip;           /* not shown (another player's view, gx_show_one_view) */
+    uint8_t skip;           /* not shown (another player's view, gx_hide) */
 } GxBatch;
 
 typedef struct {
@@ -150,6 +150,6 @@ void gx_profile_report(void);
 
 /* gx.c: show only view `index` (0-based, in player order) of the `count` views a VS frame draws (netplay, bots.c);
  * index -1 shows all */
-void gx_show_one_view(int index, int count);
+void gx_hide(int on); /* what's drawn from here on (until 0, or the end of the frame) is not shown */
 
 #endif

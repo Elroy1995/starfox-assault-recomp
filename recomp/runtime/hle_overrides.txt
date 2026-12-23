@@ -103,6 +103,11 @@ entry fn_8002D590
 # fn_8003ED3C(camera object): a VS view's update; bots.c lays the views out when one person plays against
 # bots (their view over the whole screen, the bots' cameras still updated off screen).
 entry fn_8003ED3C
+# Netplay shows each machine only its own player's view and HUD. fn_80177604 is called at the end of a view's
+# update (from fn_8003ED3C) once everything the view draws is in the frame's lists of display lists, and
+# GXCallDisplayList (from fn_801751BC, which sends them) starts each: bots.c hides the other players'.
+skip fn_80177604
+entry GXCallDisplayList
 # m2:fn_6_2BE4: the VS character-select screen's per-frame update (menus module m2); bots.c notes when
 # it runs, so bots press buttons in menus only there (to join and ready up).
 entry m2:fn_6_2BE4

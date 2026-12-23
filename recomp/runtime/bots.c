@@ -20,11 +20,12 @@
  * one just after they appear or when nobody is near (see fly() and drive()).
  * SFA_BOTS=<ports> (e.g. "234") makes those ports bots during VS matches; for testing,
  * SFA_BOTS_FLY=1 sends every bot for an Arwing, SFA_BOTS_DRIVE=1 for a Landmaster,
- * SFA_BOTS_NO_VEHICLES=1 for neither, and SFA_BOTS_DEBUG=1 logs
+ * (with SFA_BOTS_WARP=1: put right next to it), SFA_BOTS_NO_VEHICLES=1 for neither, and SFA_BOTS_DEBUG=1 logs
  * what each bot is doing, the scores, all damage taken and how well each weapon hits ([eff]).
  * On foot, bots also pick up items and use the weapons that work for them (see "weapons and items").
  * For testing: SFA_BOTS_NO_ITEMS=1 (no going for items), SFA_BOTS_GIVE=<weapon>:<ammo>,... (each bot
  * gets these when it appears), SFA_BOTS_WEAPON=<weapon> (use that one), SFA_BOTS_FIRE=tap|hold|charge,
+ * SFA_BOTS_CYCLE=1 (stand still and go through those weapons, 2 s each),
  * SFA_BOTS_NO_DODGE=1 or =<ports> (no jumping when hit, for all bots or those). The debug log also gives
  * damage taken by each player, how well each bot hits ([effp]) and why a bot died ("out:", "FELL").
  */
@@ -265,7 +266,7 @@ static int bot_mask(void);
  * keeps things like screen positions per view in memory), so the game runs the same everywhere: every player's
  * view is laid out as the whole screen (rectangle, zoom), all are drawn in full and widened alike for 16:9
  * (hle.c: wide_view), and what differs is only which view's drawing is shown: the others' draws are recorded
- * but not drawn (gx_show_one_view, gx.c), and 0x80385D38 (one view's HUD) names this machine's player.
+ * but not drawn (see "Whose drawing it is" below), and 0x80385D38 (one view's HUD) names this machine's player.
  * SFA_VS_SPLIT=1 keeps the split screen. */
 int g_net_solo;
 extern int netplay_local_port(void);
@@ -288,10 +289,6 @@ static void solo_view(void) {
         wr32(0x80385D38u, (uint32_t)me + 1);
         g_solo = 1;
         g_net_solo = 1;
-        int views = 0, shown = 0; /* views are drawn in player order */
-        for (int p = 0; p < NPLAYERS; p++)
-            if (g_match_ports >> p & 1) { if (p < me) shown++; views++; }
-        gx_show_one_view(shown, views);
         return;
     }
     uint32_t people = g_match_ports & ~(uint32_t)bot_mask();
@@ -311,6 +308,45 @@ static void solo_view(void) {
  * The person's view gets the whole screen; every other player's is still updated, into a small
  * rectangle past the picture's right and bottom edges (a negative position is taken as 0), where
  * nothing it draws can be seen. Cameras past the 4 players' are left to the game. */
+/* Whose drawing it is (netplay). A view's update draws its 3D and its HUD (crosshair, radar, gauges) into display
+ * lists, which it adds to the frame's four lists of them; the whole frame is sent later, list by list, so every
+ * view's HUD comes after all the views' 3D. An entry (12 bytes: display list, next, size) is always taken from the
+ * top of the frame's half of the buffer downwards (the word at 0x802FB050 +0x28, or +0x2C for the other half), so
+ * all the entries a view makes lie between where the top was as its update began and where it is once the view is
+ * flushed at the end. When the frame is sent, the entries of the other players' views are marked for the renderer
+ * not to be shown (gx_hide). Nothing in the game's memory differs, so the machines stay in step. */
+static uint32_t g_vn_hi[NPLAYERS], g_vn_lo[NPLAYERS]; /* a view's entries: lo <= address < hi */
+static int g_vn_view = -1; /* the view being updated */
+static uint32_t dl_top(void) { return rd32(0x802FB050u + 0x28u + 4u * (rd32(0x80386920u) & 1u)); }
+static void view_nodes_begin(int port) {
+    g_vn_view = port;
+    g_vn_hi[port] = g_vn_lo[port] = dl_top();
+}
+int rt_skip_80177604(Ctx *c) {
+    static int inside;
+    if (inside || g_vn_view < 0 || c->lr != 0x8003F1C0u) return 0;
+    inside = 1;
+    rt_call(c, 0x80177604u); /* (the function itself: this hook lets it run while inside) */
+    inside = 0;
+    g_vn_lo[g_vn_view] = dl_top();
+    g_vn_view = -1;
+    return 1;
+}
+static int g_vn_hidden;
+void view_nodes_send(void) { /* the frame starts being sent (coop.c: fn_801751BC) */
+    if (!g_vn_hidden) return;
+    g_vn_hidden = 0;
+    gx_hide(0);
+}
+void rt_hook_8015BBF0(Ctx *c) { /* GXCallDisplayList */
+    uint32_t solo = rd32(0x80385D38u), n = c->r[30];
+    if (!g_net_solo || c->lr != 0x80175244u || g_game_state != 22 || !solo) return;
+    int hide = 0;
+    for (uint32_t p = 0; p < NPLAYERS; p++)
+        if (p != solo - 1 && n >= g_vn_lo[p] && n < g_vn_hi[p]) hide = 1;
+    if (hide != g_vn_hidden) gx_hide(g_vn_hidden = hide);
+}
+
 static int g_hidden_view; /* the view being updated now is a bot's, not shown */
 void coop_note_camera(uint32_t cam);
 void rt_hook_8003ED3C(Ctx *c) {
@@ -331,6 +367,7 @@ void rt_hook_8003ED3C(Ctx *c) {
     float r[5] = {0.0f, 0.0f, 640.0f, 448.0f, 1.0f}; /* the person's: the whole screen */
     if (idx != solo - 1) { r[0] = 1000.0f; r[1] = 1000.0f; r[2] = 64.0f; r[3] = 44.0f; r[4] = 0.85f; }
     if (g_net_solo) { r[0] = r[1] = 0.0f; r[2] = 640.0f; r[3] = 448.0f; r[4] = 1.0f; } /* netplay: all alike */
+    if (g_net_solo) view_nodes_begin((int)idx);
     wr32(cam + 0x24C, solo);
     for (int k = 0; k < 5; k++) wr32(cam + 0x250 + 4 * (uint32_t)k, f2u(r[k]));
     wr32(cam + 0x264, 1);
@@ -1277,6 +1314,16 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
         if (getenv("SFA_BOTS_FLY")) m->likes = VEH_ARWING;
         if (getenv("SFA_BOTS_DRIVE")) m->likes = VEH_LANDMASTER;
     }
+    if (m->given && !me.veh && getenv("SFA_BOTS_CYCLE")) { /* (testing) through every weapon carried, 2 s each, a shot with each */
+        wr16(g_obj[port] + 0xDE, 480); /* (its own shots hurt it) */
+        uint32_t t = g_frame % 120;
+        static int last = -1;
+        int w = rd8(g_obj[port] + 0x200);
+        if (w != last) { printf("[bot %d] frame %u: weapon %d in hand\n", port + 1, g_frame, last = w); fflush(stdout); }
+        if (t < 6) out->buttons |= 0x8;
+        else if (t >= 60 && t < 70) out->buttons |= 0x100;
+        return 1;
+    }
     if (!m->given && !me.veh && getenv("SFA_BOTS_GIVE")) { /* (testing) SFA_BOTS_GIVE=<weapon>:<ammo>,... */
         m->given = 1;
         for (const char *e = getenv("SFA_BOTS_GIVE"); e && *e;) {
@@ -1350,6 +1397,11 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
         }
         m->veh_goal = 0;
     }
+    if (!m->veh_goal && m->likes >= 0 && getenv("SFA_BOTS_WARP")) { /* (testing) at once, wherever it is */
+        for (int i = 0; i < g_nveh; i++)
+            if (g_veh[i].kind == want && g_frame - g_veh[i].frame <= 30 && !veh_taken(g_veh[i].obj)) m->veh_goal = g_veh[i].obj;
+        m->veh_goal_since = now_ms;
+    }
     if (!m->veh_goal && m->likes >= 0 && now_ms >= m->veh_pause_until && !getenv("SFA_BOTS_NO_VEHICLES") && (target < 0 || best > 45.0f * 45.0f || now_ms - m->alive_since < 10000)) {
         float vbest = 140.0f * 140.0f;
         for (int i = 0; i < g_nveh; i++) {
@@ -1422,6 +1474,18 @@ int bots_pad(int port, PadState *out, uint32_t now_ms) {
     if (m->veh_goal) {
         float vx = rdf(m->veh_goal + 0x70), vy = rdf(m->veh_goal + 0x74), vz = rdf(m->veh_goal + 0x78);
         float d = sqrtf((vx - me.x) * (vx - me.x) + (vy - me.y) * (vy - me.y) + (vz - me.z) * (vz - me.z));
+        if (d > 17.0f && getenv("SFA_BOTS_WARP")) { /* (testing) right next to it at once */
+            /* (a side a second: one may be blocked) */
+            float side = (g_frame / 60 & 1) ? 1.0f : -1.0f;
+            uint32_t row = m->veh_goal + ((g_frame / 120 & 1) ? 0x40 : 0x60); /* its left, or forward */
+            d = veh_kind(m->veh_goal) == VEH_LANDMASTER ? 15.0f : 5.0f;
+            float to[3] = {vx + side * d * rdf(row), vy, vz + side * d * rdf(row + 8)};
+            for (uint32_t i = 0, w; i < 3; i++) {
+                memcpy(&w, &to[i], 4);
+                wr32(g_obj[port] + 0x70 + 4 * i, w);
+                wr32(g_obj[port] + 0x80 + 4 * i, w);
+            }
+        }
         if (veh_kind(m->veh_goal) == VEH_LANDMASTER) {
             /* the Landmaster's hull keeps a player about 13 off its middle: press Z from 18, still walking
              * up to it */

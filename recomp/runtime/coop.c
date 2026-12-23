@@ -587,10 +587,12 @@ void coop_state_changed(uint32_t st) {
 
 /* (SFA_COOP_DLSTAT) fn_801751BC: sends the frame's display lists; logs how full the frame's half of the 3 MB
  * display-list buffer (two GDLObjs at 0x802FB050: start, length, ptr, top) got, at each new most. */
+void view_nodes_send(void);
 void rt_hook_801751BC(Ctx *c) {
     static int on = -1;
     static uint32_t most;
     (void)c;
+    view_nodes_send(); /* (netplay: whose drawing is shown, bots.c) */
     if (on < 0) on = getenv("SFA_COOP_DLSTAT") != NULL;
     if (!on) return;
     uint32_t o = 0x802FB050u + rd32(0x80386920u) * 0x10u;

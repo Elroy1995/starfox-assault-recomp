@@ -162,6 +162,7 @@ class Timed:
     until the next stage. A slow connection never does that: it's late by the same amount all the time."""
 
     LEAD_MIN, LEAD_MAX = 2, 8
+    LEAD_FIT_MIN = 3  # (a frame or so for the odd late packet)
     NORMAL_RTT_MS = 140    # connections slower than this don't raise everyone's lead
     HOLD_FRAMES = 30       # a silent player's last buttons are held this long, then let go
     LOAD_WAIT_S = 8.0
@@ -193,6 +194,12 @@ class Timed:
         self.blocked = None
         self.rtts = [[] for _ in range(n)]
         self.lead_low = 0
+        self.spare = [None] * n          # (0.2.33) frames each game had to spare in its last second, plus 1; 0: it waited
+        self.spares = []                 # the least of them, second by second
+        self.lead_wait = 0               # seconds until the lead may go down again
+        self.lead_back = 10
+        self.lates = []                  # the last 15 seconds: frames came too late?
+        self.fitted = False
         self.behind_since = [None] * n
         self.warned = [-1e9] * n
         self.repeats = [0] * n
@@ -213,6 +220,8 @@ class Timed:
         prog, = struct.unpack_from(">I", body, 19)
         if prog > self.next or frame > self.next + 600:  # (a game can't be past the frames it was sent)
             return
+        if len(body) > 23:
+            self.spare[slot] = body[23]
         if frame >= self.next:
             self.inputs[slot][frame] = pad
         else:  # too late: these are the buttons from now on, and none pressed is lost
@@ -228,7 +237,7 @@ class Timed:
             o = self.offs[slot]
             o.append(prog - self.next)
             if len(o) >= 60:
-                self.off[slot] = percentile(o, 0.05)
+                self.off[slot] = percentile(o, 0.1)
                 del o[:30]
         self.pump()
 
@@ -311,16 +320,28 @@ class Timed:
                 self.rtts[slot] = (self.rtts[slot] + [ms])[-12:]
 
     def tune_lead(self):
-        """once a second: the lead covers the normal connections' round trips, and a frame and a half more"""
-        normal = []
+        """once a second: the lead covers the normal connections' round trips. It starts from the pings, with a frame
+        and a half more; games that say how many frames they really had to spare (0.2.33) then bring it down to what
+        they need, since every frame of it is a frame between pressing a button and seeing it."""
+        normal, spare = [], []
         for i in self.active():
             if len(self.rtts[i]) >= 5:
                 ms = percentile(self.rtts[i], 0.7)
                 if ms <= self.NORMAL_RTT_MS:
                     normal.append(ms)
+                    if self.spare[i] is not None:
+                        spare.append(self.spare[i])
         if not normal:
             return
         want = max(self.LEAD_MIN, min(self.LEAD_MAX, int(max(normal) * self.fps / 1000 + 1.5 + 0.999)))
+        if spare:
+            if 255 not in spare:
+                self.fitted = True
+                self.fit_lead(min(spare))
+            else:  # loading, or catching up: nothing to go by but the pings
+                self.spares = []
+                self.lead = max(self.lead, want - 2 if self.fitted else want)
+            return
         if want > self.lead:
             self.lead += 1
             self.lead_low = 0
@@ -331,6 +352,22 @@ class Timed:
                 self.lead_low = 0
         else:
             self.lead_low = 0
+
+    def fit_lead(self, least):
+        self.spares = (self.spares + [least])[-4:]
+        self.lead_wait = max(0, self.lead_wait - 1)
+        self.lates = (self.lates + [least == 0])[-15:]
+        if self.spares[-3:].count(0) >= 2 or sum(self.lates) >= 3:
+            # frames came too late in two of the last 3 seconds, or three of the last 15
+            self.lates = []
+            if self.lead < self.LEAD_MAX:
+                self.lead += 1
+            self.spares = []
+            self.lead_wait = self.lead_back  # each time it was too low, it takes longer before the next try
+            self.lead_back = min(120, self.lead_back * 2)
+        elif len(self.spares) == 4 and min(self.spares) >= 2 and not self.lead_wait and self.lead > self.LEAD_FIT_MIN:
+            self.lead -= 1
+            self.spares = []
 
     async def check_behind(self):
         now = time.monotonic()
