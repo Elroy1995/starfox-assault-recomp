@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <SDL.h>
 #include "gx.h"
+#include "controls.h"
 #include "runtime.h"
 
 /* ---- minimal OpenGL 3.3 core loader ------------------------------------------------------------ */
@@ -49,6 +50,7 @@ typedef ptrdiff_t GLsizeiptr, GLintptr;
     X(void, glBindBuffer, GLenum, GLuint) X(void, glBufferData, GLenum, GLsizeiptr, const void *, GLenum) \
     X(void, glGenVertexArrays, GLsizei, GLuint *) X(void, glBindVertexArray, GLuint) \
     X(void, glEnableVertexAttribArray, GLuint) X(void, glGetIntegerv, GLenum, GLint *) \
+    X(const unsigned char *, glGetString, GLenum) \
     X(void, glVertexAttribPointer, GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) \
     X(void, glGenFramebuffers, GLsizei, GLuint *) X(void, glBindFramebuffer, GLenum, GLuint) \
     X(void, glFramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint) \
@@ -121,9 +123,8 @@ static const GLenum k_blend_factor[8] = {0 /*ZERO*/, 1 /*ONE*/, 0x0306 /*DST_COL
 /* ---- input ----------------------------------------------------------------------------------------
  * Up to four game controllers, one per GameCube port: each controller takes the lowest free port when
  * it's connected and keeps it until it's unplugged (so players don't swap mid-match), and its player
- * light, where it has one, shows that number. Port 1 also takes the keyboard: arrows/WASD = stick,
- * Enter = START, Space/J = A, K/Backspace = B, L = X, I = Y, Q/E = L/R, Z = Z, C-stick on the numpad
- * (8/4/6/2). Ports without a controller read as unplugged, as on the console. */
+ * light, where it has one, shows that number. Port 1 also takes the keyboard. Which buttons and keys do what:
+ * controls.c. Ports without a controller read as unplugged, as on the console. */
 #define NPADS 4
 static SDL_mutex *g_pad_lock;
 static PadState g_kbd, g_ctl[NPADS];
@@ -159,36 +160,18 @@ void video_set_auto_keys(const char *list) {
     }
 }
 
-static int8_t axis8(Sint16 v) {
-    int x = v / 256;
-    if (x > -20 && x < 20) x = 0; /* dead zone */
-    return (int8_t)(x > 127 ? 127 : x < -127 ? -127 : x);
-}
-
 static void poll_controller(int slot) {
     SDL_GameController *gc = g_controllers[slot];
     PadState p = {0};
     if (gc) {
-        static const struct { SDL_GameControllerButton b; uint16_t bit; } map[] = {
-            {SDL_CONTROLLER_BUTTON_A, 0x100}, {SDL_CONTROLLER_BUTTON_B, 0x200}, {SDL_CONTROLLER_BUTTON_X, 0x400},
-            {SDL_CONTROLLER_BUTTON_Y, 0x800}, {SDL_CONTROLLER_BUTTON_START, 0x1000},
-            {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 0x10}, {SDL_CONTROLLER_BUTTON_DPAD_LEFT, 0x1},
-            {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 0x2}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, 0x4}, {SDL_CONTROLLER_BUTTON_DPAD_UP, 0x8},
-        };
-        for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
-            if (SDL_GameControllerGetButton(gc, map[i].b)) p.buttons |= map[i].bit;
-        p.stick_x = axis8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
-        p.stick_y = (int8_t)-axis8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
-        p.substick_x = axis8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
-        p.substick_y = (int8_t)-axis8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
-        p.trigger_l = (uint8_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT) / 128);
-        p.trigger_r = (uint8_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) / 128);
+        static int tap = -2; /* SFA_FAKE_PAD_TAP=N (testing, with SFA_FAKE_PAD=1): SDL's button N, tapped every 3 s */
+        if (tap == -2) tap = getenv("SFA_FAKE_PAD_TAP") ? atoi(getenv("SFA_FAKE_PAD_TAP")) : -1;
+        if (tap >= 0) SDL_JoystickSetVirtualButton(SDL_GameControllerGetJoystick(gc), tap, SDL_GetTicks() % 3000 < 150);
+        controls_pad_read(gc, &p); /* (as chosen on the start screen: controls.c) */
         static uint8_t back_was[8];
         uint8_t back = SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK);
-        if (back && !back_was[slot & 7]) g_back_hit = 1; /* (not a GameCube button: netplay.c uses it to leave) */
+        if (back && !back_was[slot & 7] && controls_back_free()) g_back_hit = 1; /* (not a GameCube button: netplay.c uses it to leave) */
         back_was[slot & 7] = back;
-        if (p.trigger_l > 200) p.buttons |= 0x40; /* digital L/R click at the end of the travel */
-        if (p.trigger_r > 200) p.buttons |= 0x20;
         p.connected = 1;
     }
     static int fake0 = -1; /* SFA_FAKE_CTL0=1 (testing): a controller with nothing pressed on port 1; =2: it taps A
@@ -316,22 +299,7 @@ static void poll_keyboard(void) {
     static Uint8 esc_was;
     if (k[SDL_SCANCODE_ESCAPE] && !esc_was) g_back_hit = 1;
     esc_was = k[SDL_SCANCODE_ESCAPE];
-    if (k[SDL_SCANCODE_RETURN]) p.buttons |= 0x1000;
-    if (k[SDL_SCANCODE_SPACE] || k[SDL_SCANCODE_J]) p.buttons |= 0x100;
-    if (k[SDL_SCANCODE_K] || k[SDL_SCANCODE_BACKSPACE]) p.buttons |= 0x200;
-    if (k[SDL_SCANCODE_L]) p.buttons |= 0x400;
-    if (k[SDL_SCANCODE_I]) p.buttons |= 0x800;
-    if (k[SDL_SCANCODE_Z]) p.buttons |= 0x10;
-    if (k[SDL_SCANCODE_Q]) { p.buttons |= 0x40; p.trigger_l = 255; }
-    if (k[SDL_SCANCODE_E]) { p.buttons |= 0x20; p.trigger_r = 255; }
-    if (k[SDL_SCANCODE_LEFT] || k[SDL_SCANCODE_A]) p.stick_x = -100;
-    if (k[SDL_SCANCODE_RIGHT] || k[SDL_SCANCODE_D]) p.stick_x = 100;
-    if (k[SDL_SCANCODE_UP] || k[SDL_SCANCODE_W]) p.stick_y = 100;
-    if (k[SDL_SCANCODE_DOWN] || k[SDL_SCANCODE_S]) p.stick_y = -100;
-    if (k[SDL_SCANCODE_KP_4]) p.substick_x = -100;
-    if (k[SDL_SCANCODE_KP_6]) p.substick_x = 100;
-    if (k[SDL_SCANCODE_KP_8]) p.substick_y = 100;
-    if (k[SDL_SCANCODE_KP_2]) p.substick_y = -100;
+    controls_keys_read(k, &p);
     SDL_LockMutex(g_pad_lock);
     g_kbd = p;
     SDL_UnlockMutex(g_pad_lock);
@@ -427,7 +395,9 @@ static void get_pad(int port, PadState *out) {
         int step = (int)(t / AUTO_KEY_STEP_MS);
         if (step < g_auto_nkeys) {
             uint16_t k = g_auto_keys[step];
-            if (t % AUTO_KEY_STEP_MS < ((k & 0xF) ? 450u : 200u)) { /* menus need a direction held longer */
+            static unsigned hold; /* SFA_KEY_HOLD=<ms> (testing): how long a direction is held */
+            if (!hold) hold = getenv("SFA_KEY_HOLD") ? (unsigned)atoi(getenv("SFA_KEY_HOLD")) : 450u;
+            if (t % AUTO_KEY_STEP_MS < ((k & 0xF) ? hold : 200u)) { /* menus need a direction held longer */
                 out->buttons |= k;
                 /* directions also move the main stick: menus read either */
                 if (k & 0x8) out->stick_y = 100;
@@ -1033,6 +1003,8 @@ static void gl_setup(void) {
         if (g_rs == 1 || !max_tex || EFB_W <= max_tex) break;
         g_rs--;
     }
+    const unsigned char *gpu = glGetString(0x1F01), *ver = glGetString(0x1F02); /* GL_RENDERER, GL_VERSION (a slow game may be on the wrong one) */
+    printf("[video] graphics: %s, OpenGL %s\n", gpu ? (const char *)gpu : "?", ver ? (const char *)ver : "?");
     printf("[video] internal resolution %dx (%dx%d)%s\n", g_rs, EFB_W, EFB_H, g_widescreen ? ", widescreen" : "");
     if (getenv("SFA_MSAA")) g_msaa_asked = atoi(getenv("SFA_MSAA"));
     GLint max_samples = 0, max_aniso = 0;
@@ -2055,6 +2027,7 @@ int video_story_lobby(int mission, int on_foot, int coop, int *choice1, int *cho
 
 static void open_controllers(void) {
     input_load_mappings();
+    if (getenv("SFA_FAKE_PAD") && !SDL_NumJoysticks()) SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, 6, 15, 0); /* (testing) */
     for (int i = 0; i < SDL_NumJoysticks(); i++) {
         input_generic_mapping(i);
         if (SDL_IsGameController(i)) add_controller(i);

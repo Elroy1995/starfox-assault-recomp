@@ -32,7 +32,7 @@ add_custom_command(OUTPUT "${FONTS_C}"
   DEPENDS fonts/font_western.bin fonts/font_japanese.bin tools/embed_fonts.cmake
   COMMENT "Embedding the system fonts")
 
-set(RUNTIME_SOURCES runtime.c hle.c threads.c dvd.c gx.c video.c card.c ax.c launcher.c updater.c bots.c netplay.c online.c
+set(RUNTIME_SOURCES runtime.c hle.c threads.c dvd.c gx.c video.c card.c ax.c launcher.c updater.c bots.c aim.c controls.c netplay.c online.c
     texpack.c mods.c coop.c texscale.c)
 if(SFA_GAME STREQUAL "GF7E01")
   set(RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/runtime")

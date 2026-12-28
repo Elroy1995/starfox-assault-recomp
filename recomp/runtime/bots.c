@@ -332,8 +332,16 @@ int rt_skip_80177604(Ctx *c) {
     g_vn_view = -1;
     return 1;
 }
-static int g_vn_hidden;
+static int g_vn_hidden, g_vn_turned, g_vn_turn_on;
+static GxTurn g_vn_turn; /* instant aim (aim.c): this machine's player's view, turned */
+int aim_turn(uint32_t obj, int port, int on_foot, GxTurn *t);
+static int pose_on_foot(int port);
+void aim_log_view(uint32_t player, int port);
 void view_nodes_send(void) { /* the frame starts being sent (coop.c: fn_801751BC) */
+    if (g_vn_turned) { g_vn_turned = 0; gx_turn(NULL); }
+    uint32_t me = rd32(0x80385D38u) - 1u;
+    if (me < NPLAYERS) aim_log_view(g_obj[me], (int)me);
+    g_vn_turn_on = g_net_solo && g_game_state == 22 && me < NPLAYERS && aim_turn(g_obj[me], (int)me, pose_on_foot((int)me), &g_vn_turn);
     if (!g_vn_hidden) return;
     g_vn_hidden = 0;
     gx_hide(0);
@@ -345,6 +353,8 @@ void rt_hook_8015BBF0(Ctx *c) { /* GXCallDisplayList */
     for (uint32_t p = 0; p < NPLAYERS; p++)
         if (p != solo - 1 && n >= g_vn_lo[p] && n < g_vn_hi[p]) hide = 1;
     if (hide != g_vn_hidden) gx_hide(g_vn_hidden = hide);
+    int turn = g_vn_turn_on && solo <= NPLAYERS && n >= g_vn_lo[solo - 1] && n < g_vn_hi[solo - 1];
+    if (turn != g_vn_turned) { g_vn_turned = turn; gx_turn(turn ? &g_vn_turn : NULL); }
 }
 
 static int g_hidden_view; /* the view being updated now is a bot's, not shown */
@@ -555,6 +565,11 @@ static int pose(int port, Pose *p) {
     p->fz = rdf(b + 0x68);
     return isfinite(p->x) && isfinite(p->y) && isfinite(p->z) && isfinite(p->fx) && isfinite(p->fy) &&
            isfinite(p->fz);
+}
+
+static int pose_on_foot(int port) {
+    Pose p;
+    return pose(port, &p) && p.kind < 0 && !ppc_is_ram(rd32(g_obj[port] + 0xF0));
 }
 
 /* a player's health (on foot), or -1 */

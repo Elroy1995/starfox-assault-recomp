@@ -1121,6 +1121,7 @@ static void timed_pace(uint32_t f) {
 }
 
 static void leave_match(void);
+void aim_inputs(const uint8_t *now, const uint8_t (*next)[12], int n); /* aim.c */
 /* Read and handle one message from socket s (index i). Returns -1 when the connection is gone. */
 static int pump_one(int i) {
     int type;
@@ -1540,6 +1541,18 @@ void netplay_pads(uint32_t status) {
             memset(dst, 0, 12);
             dst[10] = (uint8_t)(port < g_players ? 0 : 0xFF); /* players who left read as idle; others unplugged */
         }
+    }
+    if (!g_lost && g_have[f % RING][g_me] == f + 1) { /* instant aim (aim.c): this player's inputs still on their way */
+        static uint8_t mine[RING][12];
+        static uint32_t mine_to;
+        uint32_t to = f + (uint32_t)g_delay; /* what timed_send sent: always frame `to`, and any skipped before it */
+        if (mine_to > to || mine_to + RING <= to) mine_to = to;
+        for (; mine_to <= to; mine_to++) memcpy(mine[mine_to % RING], local, 12);
+        uint8_t next[24][12];
+        int n = 0;
+        for (uint32_t t = f + 1; t < g_sent_to && n < 24; t++, n++)
+            memcpy(next[n], g_have[t % RING][g_me] == t + 1 ? g_in[t % RING][g_me] : mine[t % RING], 12);
+        aim_inputs(g_in[f % RING][g_me], (const uint8_t (*)[12])next, n);
     }
     /* The host runs the match: only their Start reaches the game (it starts matches, and pauses them, and the pause
      * menu's Quit ends the match for everyone). If the host left, the next player in line takes over. The others

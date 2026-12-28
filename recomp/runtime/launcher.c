@@ -20,6 +20,7 @@
 #include "funcs.h"
 #include "runtime.h"
 #include "updater.h"
+#include "controls.h"
 #ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
@@ -960,10 +961,10 @@ static int in_game_mode(void) {
 /* ---- the screen -------------------------------------------------------------------------------- */
 #define VW 960
 #define VH 600
-enum { SCREEN_MAIN, SCREEN_BROWSE, SCREEN_NET, SCREEN_MODS };
-/* The Online button (LAN netplay) is hidden for now; the page and netplay.c stay. */
-#define SHOW_ONLINE 0
-enum { ITEM_DISC, ITEM_LANG, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_PLAY, ITEM_MODS, ITEM_ONLINE, ITEM_QUIT, ITEM_COUNT };
+enum { SCREEN_MAIN, SCREEN_BROWSE, SCREEN_NET, SCREEN_MODS, SCREEN_CONTROLS };
+/* The LAN button (netplay.c, on the same local network); online rooms are in the game's own VS menu. */
+#define SHOW_ONLINE 1
+enum { ITEM_DISC, ITEM_LANG, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_CONTROLS, ITEM_PLAY, ITEM_MODS, ITEM_ONLINE, ITEM_QUIT, ITEM_COUNT };
 /* the Mods page (mods.c): the folders in user/mods, each on or off, in order */
 void mods_scan(void), mods_save(void), mods_set(int i, int on), mods_folder(char *out, size_t n), mods_open_folder(void);
 int mods_count(void), mods_on(int i), mods_files(int i), mods_move(int i, int dir);
@@ -1059,7 +1060,7 @@ static void draw_update_banner(SDL_Renderer *r, Uint32 now) {
 }
 
 /* Main-screen layout (logical 960x600). */
-typedef struct { SDL_FRect disc_card, browse, lang, display_card, seg, fps_card, fps_seg, wide_card, wide_seg, res_card, res_seg, aa_card, aa_seg, up_card, up_seg, dist_card, dist_seg, coop_card, coop_seg, play, mods, online, quit; } Layout;
+typedef struct { SDL_FRect disc_card, browse, lang, display_card, seg, fps_card, fps_seg, wide_card, wide_seg, res_card, res_seg, aa_card, aa_seg, up_card, up_seg, dist_card, dist_seg, coop_card, coop_seg, play, mods, online, quit, controls; } Layout;
 static Layout main_layout(void) {
     Layout L;
     L.disc_card = (SDL_FRect){64, 190, 560, 76};
@@ -1072,15 +1073,16 @@ static Layout main_layout(void) {
         *cards[i] = (SDL_FRect){64, y, 560, 27};
         *segs[i] = (SDL_FRect){64 + 560 - 5 - 250, y + 2, 250, 23};
     }
-    L.play = (SDL_FRect){64, 512, 300, 46};
-    L.mods = (SDL_FRect){64 + 312, 512, 112, 46};
-    L.online = L.mods; /* (hidden: SHOW_ONLINE) */
-    L.quit = (SDL_FRect){64 + 436, 512, 124, 46};
+    L.play = (SDL_FRect){64, 512, 236, 46};
+    L.mods = (SDL_FRect){64 + 248, 512, 100, 46};
+    L.online = (SDL_FRect){64 + 360, 512, 88, 46};
+    L.quit = (SDL_FRect){64 + 460, 512, 100, 46};
+    L.controls = (SDL_FRect){640, 420, VW - 64 - 640 + 16, 42}; /* (under the controllers) */
     return L;
 }
 static SDL_FRect item_rect(const Layout *L, int item) {
     return item == ITEM_DISC ? L->browse : item == ITEM_LANG ? L->lang : item == ITEM_DISPLAY ? L->seg : item == ITEM_FPS ? L->fps_seg
-         : item == ITEM_WIDE ? L->wide_seg : item == ITEM_RES ? L->res_seg : item == ITEM_AA ? L->aa_seg : item == ITEM_UP ? L->up_seg : item == ITEM_DIST ? L->dist_seg : item == ITEM_COOP ? L->coop_seg : item == ITEM_PLAY ? L->play : item == ITEM_MODS ? L->mods : item == ITEM_ONLINE ? L->online : L->quit;
+         : item == ITEM_WIDE ? L->wide_seg : item == ITEM_RES ? L->res_seg : item == ITEM_AA ? L->aa_seg : item == ITEM_UP ? L->up_seg : item == ITEM_DIST ? L->dist_seg : item == ITEM_COOP ? L->coop_seg : item == ITEM_CONTROLS ? L->controls : item == ITEM_PLAY ? L->play : item == ITEM_MODS ? L->mods : item == ITEM_ONLINE ? L->online : L->quit;
 }
 
 /* the Online page (logical 960x600) */
@@ -1098,6 +1100,16 @@ int netplay_local_addresses(char *out, size_t n);
 
 static SDL_FRect browse_list(void) { return (SDL_FRect){64, 164, VW - 128, BROWSE_ROWS * ROW_H + 16}; }
 static SDL_FRect browse_back(void) { return (SDL_FRect){64, 44, 92, 34}; }
+
+/* the Controls page: two columns of ten, each with one place for a controller input or two for keys */
+#define CTL_ROWS 10
+static SDL_FRect ctl_tab(int i) { return (SDL_FRect){640 + i * 128.0f, 88, 128, 34}; }
+static SDL_FRect ctl_row(int i) { return (SDL_FRect){64 + (i / CTL_ROWS) * 424.0f, 168 + (i % CTL_ROWS) * 34.0f, 408, 31}; }
+static SDL_FRect ctl_cell(int i, int keys, int slot) {
+    SDL_FRect b = ctl_row(i);
+    return keys ? (SDL_FRect){b.x + 126 + slot * 141.0f, b.y + 2, 137, b.h - 4} : (SDL_FRect){b.x + 126, b.y + 2, 278, b.h - 4};
+}
+static SDL_FRect ctl_reset(void) { return (SDL_FRect){64, 520, 210, 36}; }
 
 static float approach(float v, float target, float dt, float speed) { return v + (target - v) * (1 - expf(-dt * speed)); }
 
@@ -1177,6 +1189,7 @@ static void draw_pads(SDL_Renderer *r, float fade) {
         y += 18;
     }
     text(r, "VS mode: up to 4 players.", x, y + 4, 12, alpha(C_FAINT, fade));
+    if (y > 304) return; /* (several controllers: no room for the rest) */
     text(r, "Bots: Z on the character screen,", x, y + 22, 12, alpha(C_FAINT, fade));
     text(r, "then left/right and A to choose", x, y + 38, 12, alpha(C_FAINT, fade));
     text(r, "its character, then its handicap", x, y + 54, 12, alpha(C_FAINT, fade));
@@ -1189,6 +1202,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
     SDL_SetHint("SDL_JOYSTICK_HIDAPI_STEAMDECK", "1"); /* the Deck's own controls, also when not started from Steam */
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) return -1;
     input_load_mappings();
+    if (getenv("SFA_FAKE_PAD")) SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, 6, 15, 0); /* (testing) */
     load_settings();
     if (*fullscreen_io) g_fullscreen = 1;
     char msg[256] = "", tmp[1200];
@@ -1223,6 +1237,14 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
     int net_sel = 0, net_busy = 0, net_hover = -1; /* Online page: row 0 host, 1 join */
     int msel = 0, mscroll = 0, mhover = -1; /* Mods page: the row chosen (the last row opens the folder) */
     #define mods_rows() (mods_count() + (in_game_mode() ? 0 : 1))
+    /* Controls page: cur_row -1 the tabs, 0-9 the controls, 10 Reset; cur_col counts the cells across */
+    int ctl_keys = 0, cur_row = 0, cur_col = 0, ctl_hover = -1, ctl_said_ok = 1;
+    int cap = -1, cap_slot = 0; /* waiting for the new input of this control */
+    Uint32 cap_until = 0;
+    unsigned cap_rest = 0; /* the axes that were let go since: one that's still held doesn't count */
+    char ctl_said[120] = "";
+    #define CTL_HIT(i, slot) ((i) * 2 + (slot)) /* what the mouse is on; then the tabs and Reset */
+    enum { CTL_HIT_TAB = 100, CTL_HIT_RESET = 110 };
     char my_addr[200] = "";
     Uint32 last = SDL_GetTicks();
     Layout L = main_layout();
@@ -1248,11 +1270,46 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
 
     for (int running = 1; running;) {
         int move = 0, side = 0, act = 0, back = 0, play = 0, clicked = -1, wheel = 0, seg_click = -1, fps_click = -1, res_click = -1, wide_click = -1, coop_click = -1, dist_click = -1, aa_click = -1, up_click = -1, update = 0;
+        int ctl_clear = 0; /* Delete on the Controls page: no key here */
         int bksp = 0, net_click = -1, players_click = -1;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) { running = 0; result = 0; }
             if (dialog_open) continue; /* the system dialog has the input */
+            if (cap >= 0) { /* the Controls page is waiting for a key or a button: everything else rests */
+                int from = -2;
+                if (e.type == SDL_KEYDOWN && !e.key.repeat) {
+                    int sc = e.key.keysym.scancode;
+                    if (sc == SDL_SCANCODE_ESCAPE) { cap = -1; continue; }
+                    if (ctl_keys && sc == SDL_SCANCODE_F11) { snprintf(ctl_said, sizeof ctl_said, "F11 is for full screen: choose another key"); ctl_said_ok = 0; continue; }
+                    if (ctl_keys && sc) from = controls_set_key(cap, cap_slot, sc);
+                } else if (!ctl_keys && (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERAXISMOTION)) {
+                    int code = controls_pad_event(&e);
+                    if (e.type == SDL_CONTROLLERAXISMOTION) {
+                        unsigned bit = 1u << e.caxis.axis;
+                        if (e.caxis.value > -8000 && e.caxis.value < 8000) cap_rest |= bit;
+                        if (!(cap_rest & bit)) continue;
+                    }
+                    if (code >= 0) { from = controls_set_pad(cap, code); stick_held = 0; }
+                } else if (e.type == SDL_MOUSEBUTTONDOWN) { cap = -1; continue; }
+                else if (e.type == SDL_JOYDEVICEADDED) input_generic_mapping(e.jdevice.which);
+                else if (e.type == SDL_CONTROLLERDEVICEADDED) pads_add(e.cdevice.which);
+                else if (e.type == SDL_CONTROLLERDEVICEREMOVED) pads_remove(e.cdevice.which);
+                if (from > -2) {
+                    ctl_said_ok = 1;
+                    ctl_said[0] = 0;
+                    if (from >= 0) { /* another control had it */
+                        char now_[64];
+                        if (ctl_keys) { controls_key_name(from, 0, now_, sizeof now_); if (!now_[0]) controls_key_name(from, 1, now_, sizeof now_); }
+                        else controls_pad_name(from, g_npads ? g_pads[0] : NULL, now_, sizeof now_);
+                        if (now_[0]) snprintf(ctl_said, sizeof ctl_said, "%s had that one: it's on %s now", controls_label(from), now_);
+                        else { snprintf(ctl_said, sizeof ctl_said, "%s had that one: it has no key now", controls_label(from)); ctl_said_ok = 0; }
+                    }
+                    if (controls_save()) { snprintf(ctl_said, sizeof ctl_said, "Couldn't save user/controls.cfg"); ctl_said_ok = 0; }
+                    cap = -1;
+                }
+                continue;
+            }
             if (e.type == SDL_KEYDOWN) {
                 pad_input = 0;
                 focus_visible = 1;
@@ -1280,6 +1337,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                         SDL_free(cb);
                     }
                     break;
+                case SDLK_DELETE: ctl_clear = 1; break;
                 case SDLK_u: if (screen != SCREEN_NET) update = 1; break;
                 case SDLK_F11:
                     g_fullscreen = !g_fullscreen;
@@ -1340,6 +1398,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 if (screen == SCREEN_MAIN) {
                     if (g_disc_pal && inside(L.lang, mx, my)) hit = ITEM_LANG;
                     else if (inside(L.disc_card, mx, my)) hit = ITEM_DISC;
+                    else if (inside(L.controls, mx, my)) hit = ITEM_CONTROLS;
                     else if (inside(L.display_card, mx, my)) hit = ITEM_DISPLAY;
                     else if (inside(L.fps_card, mx, my)) hit = ITEM_FPS;
                     else if (inside(L.wide_card, mx, my)) hit = ITEM_WIDE;
@@ -1350,6 +1409,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     else if (SHOW_COOP && inside(L.coop_card, mx, my)) hit = ITEM_COOP;
                     else if (inside(L.play, mx, my)) hit = ITEM_PLAY;
                     else if (inside(L.mods, mx, my)) hit = ITEM_MODS;
+                    else if (SHOW_ONLINE && inside(L.online, mx, my)) hit = ITEM_ONLINE;
                     else if (inside(L.quit, mx, my)) hit = ITEM_QUIT;
                     hover = hit;
                     if (hit >= 0) sel = hit;
@@ -1378,6 +1438,18 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                         int k = (int)((my - list.y - 8) / ROW_H);
                         if (k < BROWSE_ROWS && mscroll + k < mods_rows()) { mhover = mscroll + k; msel = mhover; hit = mhover; }
                     }
+                } else if (screen == SCREEN_CONTROLS) {
+                    ctl_hover = -1;
+                    if (inside(browse_back(), mx, my)) hit = ctl_hover = -2;
+                    else if (inside(ctl_reset(), mx, my)) { hit = ctl_hover = CTL_HIT_RESET; cur_row = CTL_ROWS; }
+                    for (int i = 0; i < 2; i++) if (inside(ctl_tab(i), mx, my)) { hit = ctl_hover = CTL_HIT_TAB + i; cur_row = -1; }
+                    for (int i = 0; i < CTL_COUNT; i++)
+                        for (int k = 0; k <= ctl_keys; k++)
+                            if (inside(ctl_cell(i, ctl_keys, k), mx, my)) {
+                                hit = ctl_hover = CTL_HIT(i, k);
+                                cur_row = i % CTL_ROWS;
+                                cur_col = (i / CTL_ROWS) * (1 + ctl_keys) + k;
+                            }
                 } else if (screen == SCREEN_NET) {
                     net_hover = -1;
                     if (inside(browse_back(), mx, my)) hit = -2;
@@ -1446,6 +1518,21 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             else if (!strncmp(script, "enter", n) && n == 5) act = 1;
             else if (!strncmp(script, "esc", n) && n == 3) back = 1;
             else if (!strncmp(script, "start", n) && n == 5) play = 1;
+            else if (!strncmp(script, "del", n) && n == 3) ctl_clear = 1;
+            else if (n > 4 && !strncmp(script, "pad-", 4)) { /* a controller's button, or an axis: 100 + 2 * axis (+ 1: negative) */
+                int c = atoi(script + 4);
+                SDL_Event k = {0};
+                if (c < 100) { k.type = SDL_CONTROLLERBUTTONDOWN; k.cbutton.button = (Uint8)c; }
+                else { k.type = SDL_CONTROLLERAXISMOTION; k.caxis.axis = (Uint8)((c - 100) / 2); k.caxis.value = c & 1 ? -32000 : 32000; }
+                SDL_PushEvent(&k);
+            }
+            else if (n > 4 && !strncmp(script, "key-", 4)) { /* a real key event, for the Controls page (a scancode's number) */
+                SDL_Event k = {0};
+                k.type = SDL_KEYDOWN;
+                k.key.keysym.scancode = (SDL_Scancode)atoi(script + 4);
+                k.key.keysym.sym = SDL_GetKeyFromScancode(k.key.keysym.scancode);
+                SDL_PushEvent(&k);
+            }
             else if (!strncmp(script, "update", n) && n == 6) update = 1;
             script += n + (script[n] == ',');
         }
@@ -1492,12 +1579,12 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 save_settings();
             }
             if (move) { /* rows: disc, display, frame rate, resolution, then play | quit */
-                static const int rows[11] = {ITEM_DISC, ITEM_LANG, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_PLAY};
-                int row = 10;
-                for (int i = 0; i < 10; i++) if (rows[i] == sel) row = i;
-                row = (row + (move > 0 ? 1 : 10)) % 11;
-                if (rows[row] == ITEM_LANG && !g_disc_pal) row = (row + (move > 0 ? 1 : 10)) % 11; /* (European disc only) */
-                if (rows[row] == ITEM_COOP && !SHOW_COOP) row = (row + (move > 0 ? 1 : 10)) % 11;
+                static const int rows[12] = {ITEM_DISC, ITEM_LANG, ITEM_DISPLAY, ITEM_FPS, ITEM_WIDE, ITEM_RES, ITEM_AA, ITEM_UP, ITEM_DIST, ITEM_COOP, ITEM_CONTROLS, ITEM_PLAY};
+                int row = 11;
+                for (int i = 0; i < 11; i++) if (rows[i] == sel) row = i;
+                row = (row + (move > 0 ? 1 : 11)) % 12;
+                if (rows[row] == ITEM_LANG && !g_disc_pal) row = (row + (move > 0 ? 1 : 11)) % 12; /* (European disc only) */
+                if (rows[row] == ITEM_COOP && !SHOW_COOP) row = (row + (move > 0 ? 1 : 11)) % 12;
                 sel = rows[row];
             }
             if (side) {
@@ -1520,7 +1607,9 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 } else if (sel == ITEM_COOP && (side > 0) != g_coop) {
                     g_coop = side > 0;
                     save_settings();
-                } else if (sel == ITEM_UP) {
+                } else if (sel == ITEM_DISC && side > 0) sel = ITEM_CONTROLS; /* (to its right) */
+                else if (sel == ITEM_CONTROLS && side < 0) sel = ITEM_DIST;
+                else if (sel == ITEM_UP) {
                     int i = up_index(g_up) + (side > 0 ? 1 : -1);
                     if (i >= 0 && i < 3) { g_up = k_up_value[i]; save_settings(); }
                 } else if (sel == ITEM_AA) {
@@ -1585,6 +1674,13 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     g_res = k_res_value[(res_index(g_res) + 1) % 5];
                     save_settings();
                     break;
+                case ITEM_CONTROLS:
+                    screen = SCREEN_CONTROLS;
+                    ctl_keys = !(g_npads && (pad_input || clicked >= 0 || script)); /* what's in use now */
+                    cur_row = cur_col = 0;
+                    ctl_hover = -1;
+                    ctl_said[0] = 0;
+                    break;
                 case ITEM_MODS:
                     screen = SCREEN_MODS;
                     mods_scan();
@@ -1624,6 +1720,53 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             if (back) { mods_save(); screen = SCREEN_MAIN; sel = ITEM_MODS; }
             if (msel < mscroll) mscroll = msel;
             if (msel >= mscroll + BROWSE_ROWS) mscroll = msel - BROWSE_ROWS + 1;
+        } else if (screen == SCREEN_CONTROLS) {
+            int cols;
+            if (cap >= 0 && (int)(SDL_GetTicks() - cap_until) >= 0) cap = -1; /* nothing was pressed */
+            if (clicked >= CTL_HIT_TAB && clicked < CTL_HIT_RESET) {
+                if (ctl_keys != clicked - CTL_HIT_TAB) { ctl_keys = !ctl_keys; ctl_said[0] = 0; }
+            } else if (clicked >= 0) act = 1; /* (the pointer chose the place) */
+            if (move == 1 || move == -1) {
+                cur_row += move;
+                if (cur_row < -1) cur_row = CTL_ROWS;
+                if (cur_row > CTL_ROWS) cur_row = -1;
+            }
+            cols = 2 * (1 + ctl_keys);
+            if (cur_row == -1 && (side || act)) { ctl_keys = side ? side > 0 : !ctl_keys; ctl_said[0] = 0; act = 0; }
+            else if (side && cur_row < CTL_ROWS) cur_col = (cur_col + (side > 0 ? 1 : cols - 1)) % cols;
+            cols = 2 * (1 + ctl_keys);
+            if (cur_col >= cols) cur_col = cols - 1;
+            if (cur_row == CTL_ROWS && act) {
+                controls_reset();
+                ctl_said_ok = !controls_save();
+                snprintf(ctl_said, sizeof ctl_said, "%s", ctl_said_ok ? "The usual buttons and keys are back" : "Couldn't save user/controls.cfg");
+            } else if (cur_row >= 0 && cur_row < CTL_ROWS) {
+                int i = cur_col / (1 + ctl_keys) * CTL_ROWS + cur_row, slot = ctl_keys ? cur_col % 2 : 0;
+                if (act && !ctl_keys && !g_npads) {
+                    snprintf(ctl_said, sizeof ctl_said, "Connect a controller to change its buttons");
+                    ctl_said_ok = 0;
+                } else if (act) {
+                    cap = i;
+                    cap_slot = slot;
+                    cap_until = SDL_GetTicks() + 6000;
+                    cap_rest = 0;
+                    for (int a = 0; a < SDL_CONTROLLER_AXIS_MAX; a++) {
+                        int held = 0;
+                        for (int k = 0; k < g_npads; k++) {
+                            int v = SDL_GameControllerGetAxis(g_pads[k], (SDL_GameControllerAxis)a);
+                            held |= v > 8000 || v < -8000;
+                        }
+                        if (!held) cap_rest |= 1u << a;
+                    }
+                    ctl_said[0] = 0;
+                } else if (ctl_clear && ctl_keys) {
+                    controls_clear_key(i, slot);
+                    ctl_said_ok = !controls_save();
+                    snprintf(ctl_said, sizeof ctl_said, "%s", ctl_said_ok ? "" : "Couldn't save user/controls.cfg");
+                }
+            }
+            if (play && disc_ok) { result = 1; running = 0; }
+            if (back) { screen = SCREEN_MAIN; sel = ITEM_CONTROLS; }
         } else if (screen == SCREEN_NET) {
             char nmsg[200];
             int ns = netplay_status(nmsg, sizeof nmsg);
@@ -1824,6 +1967,9 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             float pulse = disc_ok ? 0.5f + 0.5f * sinf((float)now / 520.0f) : 0;
             if (disc_ok) glow(r, L.play.x + L.play.w / 2, L.play.y + L.play.h / 2, 260, alpha(C_ACCENT, 0.18f + 0.10f * pulse));
             SDL_Color pc = disc_ok ? mix(C_ACCENT, C_ACCENT_HI, hov[ITEM_PLAY]) : (SDL_Color){30, 40, 66, 255};
+            FOCUS(ITEM_CONTROLS, 14);
+            panel(r, L.controls, 12, mix(C_CARD, C_CARD_HI, hov[ITEM_CONTROLS]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_CONTROLS]));
+            text_vc(r, "Change controls", L.controls.x + (L.controls.w - text_w("Change controls", 17, 0)) / 2, L.controls.y, L.controls.h, 17, C_TEXT, 0);
             FOCUS(ITEM_PLAY, 16);
             rrect(r, L.play, 16, pc);
             if (disc_ok) { /* a band of light that sweeps across now and then */
@@ -1843,6 +1989,11 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             FOCUS(ITEM_MODS, 16);
             panel(r, L.mods, 14, mix(C_CARD, C_CARD_HI, hov[ITEM_MODS]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_MODS]));
             text_vc(r, "Mods", L.mods.x + (L.mods.w - text_w("Mods", 18, 0)) / 2, L.mods.y, L.mods.h, 18, C_TEXT, 0);
+            if (SHOW_ONLINE) {
+                FOCUS(ITEM_ONLINE, 16);
+                panel(r, L.online, 14, mix(C_CARD, C_CARD_HI, hov[ITEM_ONLINE]), mix(C_FRAME, C_ACCENT_HI, hov[ITEM_ONLINE]));
+                text_vc(r, "LAN", L.online.x + (L.online.w - text_w("LAN", 18, 0)) / 2, L.online.y, L.online.h, 18, C_TEXT, 0);
+            }
             FOCUS(ITEM_QUIT, 16);
             panel(r, L.quit, 14, mix(C_CARD, C_CARD_HI, hov[ITEM_QUIT]), mix(C_FRAME_DIM, C_FRAME, hov[ITEM_QUIT]));
             text_vc(r, "Quit", L.quit.x + (L.quit.w - text_w("Quit", 18, 0)) / 2, L.quit.y, L.quit.h, 18, C_MUTED, 0);
@@ -1895,12 +2046,60 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             }
             static const char *const h[] = {"A", "On / Off", "#LB/RB", "Move", "B", "Back", "#START", "Play"};
             hints(r, h, disc_ok ? 8 : 6);
+        } else if (screen == SCREEN_CONTROLS) {
+            SDL_FRect bk = browse_back();
+            rrect(r, bk, 12, ctl_hover == -2 ? C_CARD_HI : C_CARD);
+            text_vc(r, LARROW " Back", bk.x + 16, bk.y, bk.h, 15, C_TEXT, 0);
+            g_shear = 0.2f;
+            text_ex(r, "Controls", 62, 92, 30, C_TEXT, -0.2f, 1);
+            g_shear = 0;
+            hgradient(r, (SDL_FRect){64, 126, 240, 2}, alpha(C_RING, 0.9f), alpha(C_RING, 0));
+            text(r, ctl_keys ? "The GameCube's controls on the keyboard (player 1), with up to two keys each."
+                             : "The GameCube's controls on your controller. Every controller uses the same choice.", 64, 136, 15, C_MUTED);
+            panel(r, grow((SDL_FRect){640, 88, 256, 34}, 3), 8, C_TRACK, C_FRAME_DIM);
+            for (int i = 0; i < 2; i++) {
+                const char *t = i ? "Keyboard" : "Controller";
+                SDL_FRect b = ctl_tab(i);
+                if (cur_row == -1 && focus_visible && i == ctl_keys) rrect(r, grow(b, 2), 10, C_RING);
+                if (i == ctl_keys) rrect(r, b, 8, C_ACCENT);
+                else if (ctl_hover == CTL_HIT_TAB + i) rrect(r, b, 8, C_CARD_HI);
+                text_vc(r, t, b.x + (b.w - text_w(t, 15, 0)) / 2, b.y, b.h, 15, i == ctl_keys ? C_TEXT : C_MUTED, 0);
+            }
+            for (int i = 0; i < CTL_COUNT; i++) {
+                SDL_FRect b = ctl_row(i);
+                rrect(r, b, 8, C_CARD);
+                text_vc(r, controls_label(i), b.x + 14, b.y, b.h, 15, C_TEXT, 0);
+                for (int k = 0; k <= ctl_keys; k++) {
+                    SDL_FRect c = ctl_cell(i, ctl_keys, k);
+                    int here = cur_row == i % CTL_ROWS && cur_col == (i / CTL_ROWS) * (1 + ctl_keys) + k, waiting = cap == i && cap_slot == k;
+                    char name[64];
+                    if (waiting) snprintf(name, sizeof name, "%s", ctl_keys ? "Press a key" : "Press a button, trigger or stick");
+                    else if (ctl_keys) controls_key_name(i, k, name, sizeof name);
+                    else controls_pad_name(i, g_npads ? g_pads[0] : NULL, name, sizeof name);
+                    if (here && focus_visible) rrect(r, grow(c, 2), 7, C_RING);
+                    rrect(r, c, 6, waiting ? mix(C_CARD_HI, C_ACCENT, 0.5f + 0.5f * sinf((float)now / 200.0f))
+                                   : (here && focus_visible) || ctl_hover == CTL_HIT(i, k) ? C_CARD_HI : C_TRACK);
+                    char fit[64];
+                    ellipsize(fit, sizeof fit, name[0] ? name : "-", 14, c.w - 16, 0);
+                    text_vc(r, fit, c.x + (c.w - text_w(fit, 14, 0)) / 2, c.y, c.h, 14, name[0] ? waiting ? C_TEXT : C_ACCENT_HI : C_FAINT, 0);
+                }
+            }
+            SDL_FRect rs = ctl_reset();
+            if (cur_row == CTL_ROWS && focus_visible) rrect(r, grow(rs, 2), 12, C_RING);
+            panel(r, rs, 10, ctl_hover == CTL_HIT_RESET ? C_CARD_HI : C_CARD, C_FRAME);
+            text_vc(r, "Reset to defaults", rs.x + (rs.w - text_w("Reset to defaults", 15, 0)) / 2, rs.y, rs.h, 15, C_TEXT, 0);
+            if (cap >= 0) {
+                snprintf(tmp, sizeof tmp, "Waiting for %s...  Esc cancels, or wait %d s", controls_label(cap), ((int)(cap_until - now) + 900) / 1000);
+                text_vc(r, tmp, rs.x + rs.w + 20, rs.y, rs.h, 15, C_AMBER, 0);
+            } else text_vc(r, ctl_said, rs.x + rs.w + 20, rs.y, rs.h, 15, ctl_said_ok ? C_GREEN : C_AMBER, 0);
+            static const char *const h[] = {"A", "Change", "B", "Back", "#Del", "No key"};
+            hints(r, h, ctl_keys ? 6 : 4);
         } else if (screen == SCREEN_NET) {
             SDL_FRect bk = browse_back();
             rrect(r, bk, 12, C_CARD);
             text_vc(r, LARROW " Back", bk.x + 16, bk.y, bk.h, 15, C_TEXT, 0);
             g_shear = 0.2f;
-            text_ex(r, "Play over the network", 62, 92, 30, C_TEXT, -0.2f, 1);
+            text_ex(r, "LAN play", 62, 92, 30, C_TEXT, -0.2f, 1);
             g_shear = 0;
             hgradient(r, (SDL_FRect){64, 126, 240, 2}, alpha(C_RING, 0.9f), alpha(C_RING, 0));
             text(r, "Everyone plays from their own copy of the game, on the same local network.", 64, 134, 15, C_MUTED);

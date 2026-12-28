@@ -722,7 +722,11 @@ typedef struct {
     XfLight light[8];
     uint32_t ntexgen;
     struct { int src_row, proj, abc1; } tg[8];
+    int turned, cross;
+    GxTurn turn; /* (aim.c) */
 } XfSetup;
+static int g_turned;
+static GxTurn g_turn;
 
 static void xf_setup(XfSetup *s, const RawVertex *first) {
     (void)first;
@@ -738,6 +742,9 @@ static void xf_setup(XfSetup *s, const RawVertex *first) {
         float vp = fabsf(s->sx / (s->sy != 0 ? s->sy : 1)), pr = fabsf(s->p[2] / (s->p[0] != 0 ? s->p[0] : 1));
         if (pr < vp * 1.16f) { s->p[0] *= 0.75f; s->p[1] *= 0.75f; }
     }
+    s->turned = g_turned && !s->ortho && s->sx * 2 >= EFB_WIDTH - 8;
+    s->cross = g_turned && s->ortho && g_turn.cross_dx != 0;
+    if (s->turned || s->cross) s->turn = g_turn;
     /* channel controls: 0 MatSrc, 1 LightFunc, 2-5 lights 0-3, 6 AmbSrc, 7-8 DiffuseAtten,
      * 9 AttnEnable, 10 AttnSelect (1 = spot), 11-14 lights 4-7 */
     s->any_light = 0;
@@ -862,6 +869,13 @@ static void transform(const XfSetup *s, const uint32_t *mx, const uint32_t *mn, 
     float vx = M[0] * x + M[1] * y + M[2] * z + M[3];
     float vy = M[4] * x + M[5] * y + M[6] * z + M[7];
     float vz = M[8] * x + M[9] * y + M[10] * z + M[11];
+    float vpos[3] = {vx, vy, vz}, n[3] = {0, 0, 1};
+    if (s->turned) { /* (the lights stay where they are: they're lit as the game's view has them) */
+        const float (*T)[4] = s->turn.m;
+        vx = T[0][0] * vpos[0] + T[0][1] * vpos[1] + T[0][2] * vpos[2] + T[0][3];
+        vy = T[1][0] * vpos[0] + T[1][1] * vpos[1] + T[1][2] * vpos[2] + T[1][3];
+        vz = T[2][0] * vpos[0] + T[2][1] * vpos[1] + T[2][2] * vpos[2] + T[2][3];
+    }
     const float *p = s->p;
     float cx, cy, cz, cw;
     if (s->ortho) { cx = p[0] * vx + p[1]; cy = p[2] * vy + p[3]; cz = p[4] * vz + p[5]; cw = 1; }
@@ -874,7 +888,6 @@ static void transform(const XfSetup *s, const uint32_t *mx, const uint32_t *mn, 
     o->w = cw;
 
     /* lighting works in view space: transform the normal by the normal matrix */
-    float vpos[3] = {vx, vy, vz}, n[3] = {0, 0, 1};
     if (s->any_light && v->has_nrm) {
         const float *N = (const float *)&mn[((uint32_t)v->pnmtx & 31) * 3];
         n[0] = N[0] * v->nrm[0] + N[1] * v->nrm[1] + N[2] * v->nrm[2];
@@ -917,6 +930,23 @@ static void transform(const XfSetup *s, const uint32_t *mx, const uint32_t *mn, 
     }
 }
 
+/* Instant aim: the crosshair sits where the player's body points, which leads the view in a turn, so it moves with
+ * the turned view, and the charge gauge and the ammunition beside it do too. They're told by their size and place:
+ * quads up to 80 x 80 pixels (every weapon's were measured) around that point. */
+static void cross_quad(const XfSetup *s, GxVertex *v) {
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+    for (int i = 0; i < 4; i++) {
+        float x = (v[i].x + 1) * (EFB_WIDTH / 2), y = (1 - v[i].y) * (EFB_HEIGHT / 2);
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    float w = x1 - x0, h = y1 - y0;
+    if (w < 4 || w > 88 || h < 4 || h > 90 || y0 < 95 || y1 > 262 || fabsf((x0 + x1) / 2 - s->turn.cross_x) > 96) return;
+    for (int i = 0; i < 4; i++) v[i].x += s->turn.cross_dx * (2.0f / EFB_WIDTH);
+}
+
 /* Render state is rebuilt only when a BP register changes (or a new frame starts); each rebuild
  * gets a new serial, so batching compares serials instead of whole states. */
 static GxState g_state;
@@ -936,6 +966,15 @@ static uint8_t g_hide;
 void gx_hide(int on) {
     gx_fifo_write(0x61, 1);
     gx_fifo_write(BP_HIDE << 24 | (on ? 1u : 0u), 4);
+}
+#define BP_TURN 0x7Eu /* the same way: which of g_turns (0: none) */
+static GxTurn g_turns[64];
+void gx_turn(const GxTurn *t) {
+    static uint32_t n;
+    uint32_t id = 0;
+    if (t) { id = 1 + n++ % 63; g_turns[id] = *t; }
+    gx_fifo_write(0x61, 1);
+    gx_fifo_write(BP_TURN << 24 | id, 4);
 }
 static uint32_t emit(GxPrimKind kind, const GxState *st, uint32_t serial, uint32_t n) {
     GxFrame *f = frame();
@@ -1153,6 +1192,7 @@ static void run_job(const VtxJob *jb, JobBuf *b) {
         read_vertex(rc, s + i * size, &b->raw[i]);
         transform(xs, mx, mx + MTX_PT_WORDS, &b->raw[i], &b->vs[i]);
     }
+    if (xs->cross && jb->count == 4) cross_quad(xs, b->vs);
     for (uint32_t c = 0; jb->scale_need && c < 8; c++) {
         if (!(jb->scale_need & (1u << c))) continue;
         for (uint32_t i = 0; i < jb->count; i++) { b->vs[i].uv[c][0] *= jb->ks[c]; b->vs[i].uv[c][1] *= jb->kt[c]; }
@@ -1345,6 +1385,7 @@ static void draw(uint8_t opcode, uint32_t p, uint32_t count) {
             if (i == 0 && xs_serial != g_xf_serial) { xf_setup(&xs, &raw[0]); xs_serial = g_xf_serial; }
             transform(&xs, xf, &xf[0x400], &raw[i], &vs[i]);
         }
+        if (xs.cross && count == 4) cross_quad(&xs, vs);
         float ks[8], kt[8];
         uint32_t need = texcoord_scale_factors(ks, kt);
         for (uint32_t c = 0; need && c < 8; c++) {
@@ -1615,6 +1656,7 @@ static void efb_copy(uint32_t v) {
         }
         g_sc_nwrites = 0;
         g_hide = 0;
+        if (g_turned) { g_turned = 0; g_xf_serial++; }
             upscale_collect(f);
         g_frame = NULL;
         g_frame_number++;
@@ -1641,6 +1683,12 @@ static void bp_write(uint32_t word) {
     uint32_t reg = word >> 24, val = word & 0xFFFFFF;
     if (reg == 0xFE) { bp_mask = val; return; }
     if (reg == BP_HIDE) { g_hide = val & 1; return; }
+    if (reg == BP_TURN) {
+        g_turned = (val & 63) != 0;
+        if (g_turned) g_turn = g_turns[val & 63];
+        g_xf_serial++;
+        return;
+    }
     uint32_t old = bp[reg];
     bp[reg] = (bp[reg] & ~bp_mask) | (val & bp_mask);
     /* The game rewrites most registers before every draw, usually with the same value: only a change

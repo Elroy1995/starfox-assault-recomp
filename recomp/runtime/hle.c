@@ -286,8 +286,10 @@ HLE(PADRead) {
     { extern void online_pads(uint32_t status); online_pads(status); } /* online.c: the menu's Online row */
     { extern void coop_title_pads(uint32_t status); coop_title_pads(status); } /* coop.c: the title menu's CO-OP MODE row */
     netplay_test_pads(status);
+    { extern void aim_test_pads(uint32_t status); aim_test_pads(status); } /* aim.c (testing) */
     { extern void netplay_pads(uint32_t status); netplay_pads(status); } /* netplay.c: the players' inputs */
     netplay_test_after();
+    { extern void aim_log_pads(uint32_t status); aim_log_pads(status); }
     c->r[3] = 0; /* no motor/reset bits */
 }
 

@@ -105,7 +105,7 @@ Full setup notes, options and troubleshooting are in **PLAY.txt** inside each do
 
 ## 🎮 Controls
 
-Any game controller works out of the box. The keyboard is player 1:
+Any game controller works out of the box. To choose your own buttons or keys, open **Change controls** on the start screen. The keyboard is player 1, and these are its usual keys:
 
 | GameCube | Keyboard |
 |---|---|

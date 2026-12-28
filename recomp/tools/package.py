@@ -29,6 +29,12 @@ can also press Start), and leaving takes you back to the Online menu. There's no
 the game connects to the project's room server by itself. The name you show to others is kept in
 user/online.cfg. Online play is in beta: if something goes wrong, please report it on GitHub.
 
+LAN play
+--------
+On the same local network you can play without the internet: LAN on the start screen. One player
+presses Host and tells the others the address shown there; they type it in and press Join. Everyone
+needs the same version of the game, and Windows may ask the host to allow it through the firewall.
+
 """
 
 PLAY_TXT = """Star Fox: Assault - static recompilation ({platform})
@@ -105,7 +111,12 @@ Z again for a random character, which keeps the handicap as it is); the bot then
 L (left trigger) takes the last bot out again (it steps out of its slot over a few seconds). Bots stay for rematches; backing out of the character screen removes them all.
 A pad SDL doesn't recognise gets the usual generic layout; if its buttons come out wrong, put a
 gamecontrollerdb.txt (the community list of controller layouts) in the user folder.
-The keyboard is player 1:
+To use other buttons or keys, choose "Change controls" on the start screen: pick a control, then press
+the button, trigger, stick direction or key you want for it (a control that already had it swaps with
+it). The same choice counts for every controller, on this computer only; "Reset to defaults" brings
+back the usual ones. It's kept in user/controls.cfg. If you give Back / View to a control, it no
+longer leaves an online match: hold START instead.
+The keyboard is player 1 (these are the usual keys):
     stick: WASD or arrow keys     C-stick: numpad 8/4/6/2
     A: Space or J    B: K or Backspace    X: L    Y: I    Z: Z
     L: Q             R: E                 START: Enter

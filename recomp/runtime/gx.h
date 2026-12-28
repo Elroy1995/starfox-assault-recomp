@@ -150,6 +150,12 @@ void gx_profile_report(void);
 
 /* gx.c: show only view `index` (0-based, in player order) of the `count` views a VS frame draws (netplay, bots.c);
  * index -1 shows all */
+/* Instant aim (aim.c): the 3D drawn from here on (until NULL, or the end of the frame) is moved in the view by this */
+typedef struct {
+    float m[3][4];
+    float cross_x, cross_dx; /* the crosshair's middle (of 640) and how far to move it */
+} GxTurn;
+void gx_turn(const GxTurn *t);
 void gx_hide(int on); /* what's drawn from here on (until 0, or the end of the frame) is not shown */
 
 #endif
