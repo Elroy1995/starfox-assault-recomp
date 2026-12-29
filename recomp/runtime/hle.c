@@ -664,6 +664,22 @@ void rt_hook_8000ECC8(Ctx *c) {
         fflush(stdout);
         entered = rt_timebase(); /* once per part */
     }
+    /* SFA_QUIT_PART=<seconds>[:how] (testing): quits a part to the title once it has been played that long, as the
+     * pause menu does (outcome 7 with +0x14C, how: 1-3, set) */
+    static double quit_after = -1;
+    static int quit_how = 1;
+    if (quit_after < 0) {
+        const char *s = getenv("SFA_QUIT_PART"), *colon = s ? strchr(s, ':') : NULL;
+        quit_after = s ? atof(s) : 0;
+        if (colon) quit_how = atoi(colon + 1);
+    }
+    if (st == 16 && quit_after > 0 && (double)(rt_timebase() - entered) / 40500000.0 >= quit_after) {
+        wr8(0x802A2B60u + 0x14C, (uint8_t)quit_how);
+        wr8(0x802A2B60u + 0x142, 7);
+        printf("[stage] SFA_QUIT_PART: quitting stage %u\n", rd8(0x802A2B60u + 0x13C));
+        fflush(stdout);
+        entered = rt_timebase();
+    }
     /* SFA_COUNT_CALLS (see runtime.c): report every 10 s from the SFA_CLEAR_PART stop stage on */
     static uint64_t next_count;
     if (g_count_hi && rd8(0x802A2B60u + 0x13C) >= stop_stage && rt_timebase() >= next_count) {
@@ -958,6 +974,7 @@ static void story_char_load_now(Ctx *c, uint32_t stage) {
     Ctx saved = *c;
     uint32_t used = rd32(0x80385BF0u), done = rd32(0x80385BE4u), size = rd32(0x80385BE0u); /* used: queued, done: loaded */
     uint32_t room = 0x80000000u + PPC_MEM_SIZE - STORY_PILOT_ROOM - rd32(0x80385BDCu); /* as an offset in the buffer */
+    uint32_t packs = rd32(0x80385BD8u); /* how many model packs are in (their numbers 0x8029AD90, their places 0x8029AECC) */
     log_pack_buffer("before the pilot's");
     wr32(0x80385BF0u, room);
     wr32(0x80385BE4u, room);
@@ -1006,6 +1023,9 @@ static void story_char_load_now(Ctx *c, uint32_t stage) {
         wr32(0x80385BE8u, 0);
         wr32(0x80385F44u, 0);
     }
+    /* leaving the mission takes the packs off one by one, and the next load goes where the last one taken off was
+     * (fn_80016FA8): for the pilots' that must be here, not their own place, or the title's voices run past the end */
+    for (uint32_t i = packs; i < rd32(0x80385BD8u); i++) wr32(0x8029AECCu + i * 4, used);
     wr32(0x80385BE4u, done);
     wr32(0x80385BF0u, used); /* the mission's own go where they always do */
     wr32(0x80385BE0u, size);
