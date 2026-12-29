@@ -159,17 +159,19 @@ class Timed:
 
     A computer that can't run the game at full speed falls further and further behind. In a public room with others
     left to play it's taken out; in a private room or with two players the match slows to its speed instead (hold),
-    until the next stage. A slow connection never does that: it's late by the same amount all the time."""
+    until it has gone at full speed for a while. A slow connection never does that: it's late by the same amount all the time."""
 
     LEAD_MIN, LEAD_MAX = 2, 8
-    LEAD_FIT_MIN = 3  # (a frame or so for the odd late packet)
+    LEAD_FIT_MIN = 3  # (a frame or so for the odd late packet; at 30 fps a frame is twice as long, so 2 will do)
     NORMAL_RTT_MS = 140    # connections slower than this don't raise everyone's lead
     HOLD_FRAMES = 30       # a silent player's last buttons are held this long, then let go
     LOAD_WAIT_S = 8.0
     WARN_S, OUT_S = 3.0, 10.0  # a game this far behind is told; one this far behind for OUT_FOR_S is taken out
     OUT_FOR_S = 10.0
     HOLD_BEHIND, HOLD_FOR_S = 90, 2.0  # (private) this many frames later than its connection explains, for this long
-    HOLD_SLACK = 12        # and the frames it's then kept within
+    HOLD_GROWS = 12        # or: this many, and more each second for two seconds while it runs (a slow computer, not a freeze)
+    HOLD_FREE_S = 10       # full speed for this long: the match doesn't go at that computer's speed any longer
+    HOLD_SLACK = 2         # and the frames it's then kept within, past what the lead covers: each adds to its player's delay
     MAX_BACKLOG = 1 << 20  # bytes waiting to be sent to one game: its connection is as good as gone
     IDLE = bytes(12)
 
@@ -205,6 +207,8 @@ class Timed:
         self.repeats = [0] * n
         self.hold = [None] * n           # the most frames this game may be behind now, when the match keeps its pace
         self.slow_since = [None] * n
+        self.trail = [[] for _ in range(n)]  # (time, frames behind, its frame) of the last seconds
+        self.pace = []                   # (time, the furthest game's frame) of the last seconds of a hold
         self.moved = [0.0] * n           # when the game last got on (a frozen one isn't held for)
         self.begun = False
         self.task = asyncio.ensure_future(self.ticker())
@@ -230,7 +234,7 @@ class Timed:
             self.missed[slot] = 0
         if prog > self.prog[slot]:
             if self.hold[slot] is not None:  # close in on it gently: the others run at 3/4 of its speed meanwhile
-                self.hold[slot] = max(self.explained(slot) + self.HOLD_SLACK, self.hold[slot] - 0.25 * (prog - self.prog[slot]))
+                self.hold[slot] = max(1, self.explained(slot) - self.lead + self.HOLD_SLACK, self.hold[slot] - 0.25 * (prog - self.prog[slot]))
             self.moved[slot] = time.monotonic()
             self.prog[slot] = prog
             self.settled.setdefault(prog, flags & 1)
@@ -263,7 +267,7 @@ class Timed:
             trig = self.next - self.lead
             if trig >= 0 and not self.settled.get(trig, 1):
                 late = [i for i in act if not self.forgiven[i]
-                        and self.prog[i] < trig - 10 - min(90, int(self.usual[i]))]
+                        and self.prog[i] < trig - 10 - min(90, int(self.usual[i]), int(self.explained(i)) + 5)]
                 if late:
                     now = time.monotonic()
                     if self.blocked is None:
@@ -273,7 +277,6 @@ class Timed:
                     for i in late:
                         self.forgiven[i] = True
                         log.info("room %s: not waiting for player %d's stage any longer", self.room.code, i + 1)
-                self.hold = [None] * self.n
             elif trig >= 0:
                 self.forgiven = [False] * self.n
                 if self.held(trig):
@@ -334,6 +337,12 @@ class Timed:
         if not normal:
             return
         want = max(self.LEAD_MIN, min(self.LEAD_MAX, int(max(normal) * self.fps / 1000 + 1.5 + 0.999)))
+        if any(self.hold[i] is not None for i in self.active()):
+            # the match goes at a slow computer's speed: the others wait for that, not for their connections
+            want = max(self.LEAD_MIN, min(self.LEAD_MAX, int(max(normal) * self.fps / 1000 + 0.5 + 0.999)))
+            self.lead += (want > self.lead) - (want < self.lead)
+            self.spares, self.lates = [], []
+            return
         if spare:
             if 255 not in spare:
                 self.fitted = True
@@ -364,18 +373,34 @@ class Timed:
                 self.lead += 1
             self.spares = []
             self.lead_wait = self.lead_back  # each time it was too low, it takes longer before the next try
-            self.lead_back = min(120, self.lead_back * 2)
-        elif len(self.spares) == 4 and min(self.spares) >= 2 and not self.lead_wait and self.lead > self.LEAD_FIT_MIN:
+            self.lead_back = min(40, self.lead_back * 2)
+        elif len(self.spares) == 4 and min(self.spares) >= 2 and not self.lead_wait and self.lead > (
+                self.LEAD_FIT_MIN if self.fps > 45 else 2):
             self.lead -= 1
             self.spares = []
+
+    def falls_behind(self, i):
+        t = self.trail[i]
+        return (len(t) == 3 and t[-1][1] >= self.explained(i) + self.HOLD_GROWS
+                and all(b[1] > a[1] and b[2] - a[2] >= 0.3 * self.fps * (b[0] - a[0]) for a, b in zip(t, t[1:])))
 
     async def check_behind(self):
         now = time.monotonic()
         act = self.active()
         ahead = max(self.prog[i] for i in act)
         steady = self.settled.get(ahead, 1)
+        if not steady or all(h is None for h in self.hold):
+            self.pace = []
+        else:
+            self.pace = (self.pace + [(now, ahead)])[-self.HOLD_FREE_S - 1:]
+            t, f = self.pace[0]
+            if len(self.pace) > self.HOLD_FREE_S and ahead - f >= 0.985 * self.fps * (now - t):
+                self.hold = [None] * self.n
+                self.pace = []
+                log.info("room %s: the match is at full speed again", self.room.code)
         for i in act:
             behind = ahead - self.prog[i]
+            self.trail[i] = (self.trail[i] + [(now, behind, self.prog[i])])[-3:] if steady else []
             if steady and behind < 90:
                 self.usual[i] += (behind - self.usual[i]) * (0.7 if behind > self.usual[i] else 0.1)
             s = behind / self.fps
@@ -390,12 +415,16 @@ class Timed:
             keep = not self.room.public or len(self.active()) < 3  # nobody is taken out here
             if keep:
                 self.behind_since[i] = None
-                if not steady or self.hold[i] is not None or behind < self.explained(i) + self.HOLD_BEHIND:
+                falls = self.falls_behind(i)
+                if not steady or self.hold[i] is not None or not falls and behind < self.explained(i) + self.HOLD_BEHIND:
                     self.slow_since[i] = None
-                elif self.slow_since[i] is None:
+                elif self.slow_since[i] is None and not falls:
                     self.slow_since[i] = now
-                elif now - self.slow_since[i] >= self.HOLD_FOR_S and now - self.moved[i] < 1:
+                elif falls or now - self.slow_since[i] >= self.HOLD_FOR_S and now - self.moved[i] < 1:
                     self.hold[i] = float(behind)
+                    if now - self.warned[i] < LAG_WARN_S:
+                        continue
+                    self.warned[i] = now
                     log.info("room %s: %s (player %d) can't keep up: the match goes at their speed", self.room.code, c.name, i + 1)
                     m = bytes([2, CAUSE_SPEED, i]) + c.name.encode("ascii", "replace")[:16]
                     for k in self.active():

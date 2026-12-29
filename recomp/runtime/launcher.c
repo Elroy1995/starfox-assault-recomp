@@ -1101,10 +1101,10 @@ int netplay_local_addresses(char *out, size_t n);
 static SDL_FRect browse_list(void) { return (SDL_FRect){64, 164, VW - 128, BROWSE_ROWS * ROW_H + 16}; }
 static SDL_FRect browse_back(void) { return (SDL_FRect){64, 44, 92, 34}; }
 
-/* the Controls page: two columns of ten, each with one place for a controller input or two for keys */
-#define CTL_ROWS 10
+/* the Controls page: two columns of eleven, each with one place for a controller input or two for keys */
+#define CTL_ROWS 11
 static SDL_FRect ctl_tab(int i) { return (SDL_FRect){640 + i * 128.0f, 88, 128, 34}; }
-static SDL_FRect ctl_row(int i) { return (SDL_FRect){64 + (i / CTL_ROWS) * 424.0f, 168 + (i % CTL_ROWS) * 34.0f, 408, 31}; }
+static SDL_FRect ctl_row(int i) { return (SDL_FRect){64 + (i / CTL_ROWS) * 424.0f, 164 + (i % CTL_ROWS) * 31.5f, 408, 29}; }
 static SDL_FRect ctl_cell(int i, int keys, int slot) {
     SDL_FRect b = ctl_row(i);
     return keys ? (SDL_FRect){b.x + 126 + slot * 141.0f, b.y + 2, 137, b.h - 4} : (SDL_FRect){b.x + 126, b.y + 2, 278, b.h - 4};
@@ -1237,7 +1237,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
     int net_sel = 0, net_busy = 0, net_hover = -1; /* Online page: row 0 host, 1 join */
     int msel = 0, mscroll = 0, mhover = -1; /* Mods page: the row chosen (the last row opens the folder) */
     #define mods_rows() (mods_count() + (in_game_mode() ? 0 : 1))
-    /* Controls page: cur_row -1 the tabs, 0-9 the controls, 10 Reset; cur_col counts the cells across */
+    /* Controls page: cur_row -1 the tabs, 0-10 the controls, 11 Reset; cur_col counts the cells across */
     int ctl_keys = 0, cur_row = 0, cur_col = 0, ctl_hover = -1, ctl_said_ok = 1;
     int cap = -1, cap_slot = 0; /* waiting for the new input of this control */
     Uint32 cap_until = 0;
@@ -1270,7 +1270,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
 
     for (int running = 1; running;) {
         int move = 0, side = 0, act = 0, back = 0, play = 0, clicked = -1, wheel = 0, seg_click = -1, fps_click = -1, res_click = -1, wide_click = -1, coop_click = -1, dist_click = -1, aa_click = -1, up_click = -1, update = 0;
-        int ctl_clear = 0; /* Delete on the Controls page: no key here */
+        int ctl_clear = 0; /* Delete on the Controls page: no key or button here */
         int bksp = 0, net_click = -1, players_click = -1;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -1303,7 +1303,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                         if (ctl_keys) { controls_key_name(from, 0, now_, sizeof now_); if (!now_[0]) controls_key_name(from, 1, now_, sizeof now_); }
                         else controls_pad_name(from, g_npads ? g_pads[0] : NULL, now_, sizeof now_);
                         if (now_[0]) snprintf(ctl_said, sizeof ctl_said, "%s had that one: it's on %s now", controls_label(from), now_);
-                        else { snprintf(ctl_said, sizeof ctl_said, "%s had that one: it has no key now", controls_label(from)); ctl_said_ok = 0; }
+                        else { snprintf(ctl_said, sizeof ctl_said, "%s had that one: it has no %s now", controls_label(from), ctl_keys ? "key" : "button"); ctl_said_ok = 0; }
                     }
                     if (controls_save()) { snprintf(ctl_said, sizeof ctl_said, "Couldn't save user/controls.cfg"); ctl_said_ok = 0; }
                     cap = -1;
@@ -1759,8 +1759,9 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                         if (!held) cap_rest |= 1u << a;
                     }
                     ctl_said[0] = 0;
-                } else if (ctl_clear && ctl_keys) {
-                    controls_clear_key(i, slot);
+                } else if (ctl_clear) {
+                    if (ctl_keys) controls_clear_key(i, slot);
+                    else controls_clear_pad(i);
                     ctl_said_ok = !controls_save();
                     snprintf(ctl_said, sizeof ctl_said, "%s", ctl_said_ok ? "" : "Couldn't save user/controls.cfg");
                 }
@@ -2092,8 +2093,8 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 snprintf(tmp, sizeof tmp, "Waiting for %s...  Esc cancels, or wait %d s", controls_label(cap), ((int)(cap_until - now) + 900) / 1000);
                 text_vc(r, tmp, rs.x + rs.w + 20, rs.y, rs.h, 15, C_AMBER, 0);
             } else text_vc(r, ctl_said, rs.x + rs.w + 20, rs.y, rs.h, 15, ctl_said_ok ? C_GREEN : C_AMBER, 0);
-            static const char *const h[] = {"A", "Change", "B", "Back", "#Del", "No key"};
-            hints(r, h, ctl_keys ? 6 : 4);
+            const char *const h[] = {"A", "Change", "B", "Back", "#Del", ctl_keys ? "No key" : "No button"};
+            hints(r, h, 6);
         } else if (screen == SCREEN_NET) {
             SDL_FRect bk = browse_back();
             rrect(r, bk, 12, C_CARD);

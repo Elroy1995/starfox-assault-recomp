@@ -53,6 +53,7 @@ typedef void (*GuestFn)(Ctx *c);
 /* Mapped: the whole 32 MB window (0x80000000-0x81FFFFFF). The game never uses the top 8 MB; the runtime may
  * (story co-op's bigger display-list buffer, coop.c). */
 #define PPC_MEM_SIZE 0x02000000u
+#define STORY_PILOT_ROOM 0x00050000u /* the last of it: the other story pilots' models (hle.c); coop.c has the rest */
 #define PPC_LC_SIZE 0x4000u      /* 16 KB locked L1 cache at 0xE0000000 */
 
 /* Guest RAM (PPC_MEM_SIZE bytes, mirrored at 0x80000000 and 0xC0000000) lives at a fixed host address,

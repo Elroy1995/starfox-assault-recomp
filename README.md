@@ -118,6 +118,8 @@ Any game controller works out of the box. To choose your own buttons or keys, op
 
 F11 or Alt+Enter toggles fullscreen.
 
+**Triggers without an analog press** (such as the Switch Pro Controller's): on the **Change controls** page, give **L (light)** and **R (light)** a button each. A light press banks the Arwing; the full **L** and **R** roll it. On foot, with a control type that shoots with **R**, a button or key works on its own: each press fires a shot.
+
 **Story co-op (beta):** on the title menu, press down past BONUS GAME to **CO-OP MODE** and press **A**. Before each mission both players pick a pilot and get ready; player 1 can press **START** to play alone. Use two controllers, or the keyboard and one controller.
 
 > [!NOTE]
@@ -149,6 +151,7 @@ The decompilation work that this started from is described in [docs/DECOMP.md](d
 ## 🙏 Credits
 
 - [decomp-toolkit](https://github.com/encounter/decomp-toolkit) and [dtk-template](https://github.com/encounter/dtk-template) by encounter, for splitting the game.
+- [bossman-CT](https://github.com/bossman-CT/sfassault-recomp)'s sfassault-recomp (MIT License), for finding the unused story models and motions of the other pilots and how to load them.
 - The [Dolphin](https://dolphin-emu.org/) project, for its replacement system fonts (Droid Sans, Apache License 2.0) and years of GameCube documentation.
 - [SDL](https://www.libsdl.org/), for windows, input and audio.
 

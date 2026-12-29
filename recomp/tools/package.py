@@ -121,6 +121,8 @@ The keyboard is player 1 (these are the usual keys):
     A: Space or J    B: K or Backspace    X: L    Y: I    Z: Z
     L: Q             R: E                 START: Enter
 F11 or Alt+Enter toggles fullscreen.
+If your controller's triggers are plain buttons (such as the Switch Pro Controller's), give L (light)
+and R (light) a button each: a light press banks the Arwing, the full L and R roll it.
 
 {online}Options
 -------

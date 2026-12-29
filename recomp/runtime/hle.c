@@ -443,15 +443,20 @@ int rt_skip_8001D5B4(Ctx *c) {
     return 1;
 }
 
-/* fn_80095750(size, size2): sets up the motion pack loader's buffers at stage start (story stages pass
- * 0x7D000, VS 0xCD000). With another story pilot the story buffer gets VS's size, so that character's
- * motion pack (mot_pack_0X_4) fits next to the stage's own. */
-int g_story_body_swap; /* Mission 3: draw Fox's body as this character's (0 = off) */
+/* fn_80095750(size, size2): sets up the motion pack loader's buffers, when a stage that loads everything starts
+ * (story missions pass 0x7D000, VS 0xCD000). With another story pilot the buffer gets VS's size, so that
+ * character's motions (mot_pack_0X_2) fit beside the mission's own; two different ones (story co-op) need more. */
 static int g_story_char_on; /* the current stage loads another character (set at stage start) */
+static int g_story_fresh;   /* the areas were just made: the pilots' packs go in before the stage's */
+static int g_story_packs;   /* the pilots' model packs, below the mission's own (rt_hook_80016ED0) */
+static int story_char_two(void);
 void rt_hook_80095750(Ctx *c) {
+    g_story_packs = 0;
+    g_story_fresh = g_story_char_on;
     if (g_story_char_on && c->r[3] < 0xCD000u) {
-        printf("[stage] motion buffers %X, %X -> CD000, 96000\n", c->r[3], c->r[4]);
-        c->r[3] = 0xCD000u;
+        uint32_t size = story_char_two() ? 0x11D000u : 0xCD000u;
+        printf("[stage] motion buffers %X, %X -> %X, 96000\n", c->r[3], c->r[4], size);
+        c->r[3] = size;
         if (c->r[4] < 0x96000u) c->r[4] = 0x96000u; /* model slots (fn_80092FB8), as VS sizes it */
     }
 }
@@ -460,20 +465,20 @@ void rt_hook_80095750(Ctx *c) {
  * the game window) and plays that mission's parts on foot as them. Character IDs: 0 Fox, 1 Falco,
  * 2 Slippy, 3 Krystal, kept in the game info at +0x143 (0x802A2CA3, copy at +0x2EB), which VS mode's
  * character screen fills and player objects copy to +0x1FB.
- * - Another character's VS packs are loaded after the stage's own (fn_8001A128 below), with a larger
- *   motion buffer (fn_80095750 above).
- * - Player models: story stages take the player's model IDs from 0x8022BE28 (two per character), VS from
- *   0x8022BE10; the chosen character's story entry gets its VS IDs (the loaded pack has those).
- * - Riding on an Arwing's wing (stage table +4 = 2: stages 13, 21-23): the rider is always Fox.
- * - Mission 3 (stages 9, 10): its player is a Fox-only stage object (class fn_800AC9B8) that misbehaves
- *   when the game info names another character, so the game keeps Fox there and that object's models
- *   are looked up as the character's instead (rt_hook_80169524).
+ * - The disc has story models (nud/tex_pack_62-64) and story motions (mot_pack_0X_2) for each of them, made like
+ *   Fox's, which the game never loads: they're loaded before the mission's own packs (rt_hook_8005ECA4), with a
+ *   larger motion buffer (fn_80095750 above). VS's own are simpler and move at half the rate. That these packs
+ *   exist, and the order they must load in, is bossman-CT's finding (sfassault-recomp, MIT license:
+ *   docs/dev/story-character.md, src/story_character.cpp).
+ * - Riding on an Arwing's wing (stage table +4 = 2: stages 13, 21-23): m10 asks for Fox by number, so the
+ *   pilot is put in as the rider is made (rt_hook_80079250).
  * SFA_STORY_CHAR=<0-3> (testing) skips the picker and plays every mission as that character;
  * SFA_NO_PILOT_PICKER=1 skips it too (Fox). */
 extern int g_netplay;
 static int g_story_char = -1;                 /* this stage's character when not Fox, else -1 */
-static int g_story_char_stage = -1;           /* ...and that stage */
+static int g_story_char_mission = -1;         /* ...and its mission */
 int g_story_char2 = -1;                       /* story co-op: player 2's, when not Fox (coop.c creates it) */
+static int story_char_two(void) { return g_story_char > 0 && g_story_char2 > 0 && g_story_char != g_story_char2; }
 static int g_pick_mission = -1, g_pick_char;  /* the mission picked for and its character */
 static int g_pick_char2;                      /* story co-op: player 2's character */
 static int g_pick_choice = -1, g_pick_choice2 = -1; /* the pickers' entries (4 = Random), remembered */
@@ -512,14 +517,9 @@ void rt_hook_8005F470(Ctx *c) {
     uint32_t part = stage < 0x3B ? rd8(0x80223561u + stage * 0x14) : 0;
     printf("[stage] start stage %d (mission %d, part %02X)\n", (int)stage, (int)mission + 1, part);
 
-    static uint32_t table[6];
-    static int saved;
-    if (!saved) { for (int i = 0; i < 6; i++) table[i] = rd32(0x8022BE28u + 4u * (uint32_t)i); saved = 1; }
-    else for (int i = 0; i < 6; i++) wr32(0x8022BE28u + 4u * (uint32_t)i, table[i]); /* an earlier stage's swap */
     g_story_char = -1;
     g_story_char2 = -1;
     g_story_char_on = 0;
-    g_story_body_swap = 0;
     int story = stage < 0x20 && mission <= 9 && rd8(0x802A2C9Du) == 0;
     if (!story) { fflush(stdout); return; }
 
@@ -577,47 +577,44 @@ void rt_hook_8005F470(Ctx *c) {
     int coop = coop_enabled();
     ch = sc ? atoi(sc) : g_pick_char;
     ch2 = sc2 ? atoi(sc2) : g_pick_char2;
+    if (!mission_on_foot((int)mission)) ch = ch2 = 0;
     int wing = rd16(0x80223564u + stage * 0x14) == 2, m3 = mission == 2;
-    /* player 2 (story co-op, on-foot parts; not Mission 3, whose player is a stage object of its own) */
+    /* player 2 (story co-op, on-foot parts; Mission 3 is for one player) */
     if (coop && ch2 >= 1 && ch2 <= 3 && !wing && !m3) {
         g_story_char2 = ch2;
         g_story_char_on = 1;
-        wr32(0x8022BE28u + (uint32_t)ch2 * 4u, rd32(0x8022BE10u + (uint32_t)ch2 * 4u));
         printf("[stage] player 2 is character %d\n", ch2);
     }
-    if (ch < 1 || ch > 3 || wing) {
-        if (ch >= 1 && ch <= 3) printf("[stage] riding an Arwing's wing: player 1 is Fox\n");
-        wr8(0x802A2CA3u, 0);
-        wr8(0x802A2E4Bu, 0);
-        fflush(stdout);
-        return;
+    if (ch < 1 || ch > 3) ch = 0;
+    if (ch) {
+        g_story_char = ch;
+        g_story_char_mission = (int)mission;
+        g_story_char_on = 1;
+        printf("[stage] player 1 is character %d%s\n", ch, wing ? " (on an Arwing's wing)" : "");
     }
-    g_story_char = ch;
-    g_story_char_stage = (int)stage;
-    g_story_char_on = 1;
-    if (m3) {
-        g_story_body_swap = ch;
-        wr8(0x802A2CA3u, 0);
-        wr8(0x802A2E4Bu, 0);
-        printf("[stage] Mission 3: Fox's body drawn as character %d's\n", ch);
-    } else {
-        printf("[stage] player 1 is character %d\n", ch);
-        wr8(0x802A2CA3u, (uint8_t)ch);
-        wr8(0x802A2E4Bu, (uint8_t)ch);
-        wr32(0x8022BE28u + (uint32_t)ch * 4u, rd32(0x8022BE10u + (uint32_t)ch * 4u));
-    }
+    wr8(0x802A2CA3u, (uint8_t)ch);
+    wr8(0x802A2E4Bu, (uint8_t)ch);
     fflush(stdout);
 }
 
 /* A mission's later parts run the stage setup (fn_8001D5B4) after the stage start above, and it sets the
  * pilot byte back to Fox (0). A part that keeps the player from the part before (Mission 4's second) still
  * showed the chosen pilot, but one that makes a new player (Mission 4's last, after the ride on Falco's
- * wing) made Fox. So once the setup has run for the stage the pilot was set for, it's set again. */
+ * wing) made Fox. So once the setup has run for a stage of the pilot's mission, it's set again. */
 static void story_char_after_setup(void) {
-    if (g_story_char < 1 || g_story_char > 3 || g_story_body_swap) return;
-    if ((int)rd8(0x802A2B60u + 0x13C) != g_story_char_stage) return;
+    if (g_story_char < 1 || g_story_char > 3) return;
+    uint32_t stage = rd8(0x802A2B60u + 0x13C); /* (a retry of a later part starts the mission's first stage too) */
+    if (rd8(0x802A2C9Du) != 0 || stage >= 0x20 || (int)rd8(0x80223560u + stage * 0x14) != g_story_char_mission) return;
     wr8(0x802A2CA3u, (uint8_t)g_story_char);
     wr8(0x802A2E4Bu, (uint8_t)g_story_char);
+}
+
+/* fn_80079250(parent, port, character, ...): m10 makes the rider on an Arwing's wing with it, asking for Fox (0) */
+void rt_hook_80079250(Ctx *c) {
+    uint32_t stage = rd8(0x802A2B60u + 0x13C);
+    if (g_story_char < 1 || c->r[4] != 0 || rd8(0x802A2C9Du) != 0 || stage >= 0x20) return;
+    if (rd16(0x80223564u + stage * 0x14) == 2 && (int)rd8(0x80223560u + stage * 0x14) == g_story_char_mission)
+        c->r[5] = (uint32_t)g_story_char;
 }
 
 /* fn_8000ECC8(ctl): the game's main state machine, called every frame with its control block; ctl+0x34
@@ -647,13 +644,6 @@ void rt_hook_8000ECC8(Ctx *c) {
     }
     uint32_t st = rd32(c->r[3] + 0x34);
     g_game_state = st;
-    extern int g_story_bundle_restore;
-    if (g_story_bundle_restore && st >= 16) { /* another story pilot's packs are loaded by now */
-        wr8(0x80386148u, (uint8_t)(g_story_bundle_restore - 1));
-        g_story_bundle_restore = 0;
-        extern void story_pack_done(void);
-        story_pack_done();
-    }
     if (st != last) {
         if (log) {
             printf("[state] %d -> %u (stage %u, ctl %08X)\n", (int)last, st, rd8(0x802A2B60u + 0x13C), c->r[3]);
@@ -912,48 +902,85 @@ void rt_hook_8013B2EC(Ctx *c) {
     }
 }
 
-/* Story stages and other pilots (see rt_hook_8005F470). fn_8005ECA4(stage) runs a story stage's
- * asset script, which queues the stage's packs into the pack buffer (base 0x80385BDC, size 0x80385BE0,
- * used 0x80385BF0; fn_80017958 refuses a pack that doesn't fit, error 0x80385BE8 = 0x7E); fn_8001A128,
- * called right after it, loads the queue. The other character's assets (as VS mode loads them, from the
- * per-character table at 0x80229120: model packs at +0x40, textures at +0x58, animations at +0x64) are
- * loaded after the stage's own, at that fn_8001A128 call, since story stages only bring Fox's. */
-static int g_story_char_pending;
-int g_story_bundle_restore; /* 0x80386148's value + 1, to put back once the stage is played */
-static uint8_t g_story_bundle;      /* the stage's value of 0x80386148 */
-static int g_story_model_pack = -1; /* the character's model pack, being loaded from the disc */
+/* Story stages and other pilots (see rt_hook_8005F470). fn_8005ECA4(stage) runs a story stage's asset script,
+ * which queues the stage's packs into the pack buffer (base 0x80385BDC, size 0x80385BE0, used 0x80385BF0;
+ * fn_80017958 refuses a pack that doesn't fit, error 0x80385BE8 = 0x7E). Another pilot's packs (per-character table
+ * at 0x80229120: story models +0x4C, motions +0x58, voice +0x64) are loaded right before the script of the stage
+ * that loads the mission: the boss parts take the last model pack off and put another there (fn_80017064), so the
+ * pilot's can't be the last. Their models go to a place of their own above the game's RAM (STORY_PILOT_ROOM): Mission
+ * 9's packs leave room for one pilot only, and two (story co-op) crashed it. */
 static void log_pack_buffer(const char *when) {
-    printf("[stage] pack buffer %s: base %08X size %X used %X, %d queued, error %d\n", when, rd32(0x80385BDCu),
-           rd32(0x80385BE0u), rd32(0x80385BF0u), (int)rd32(0x80385BECu), (int)rd32(0x80385BE8u));
-}
-static void story_char_queue(Ctx *c);
-static int g_story_char_wanted; /* the stage started loading: add the character's packs once it's done */
-void rt_hook_8005ECA4(Ctx *c) {
-    if (!g_story_char_on) return;
-    log_pack_buffer("before the stage's assets");
-    printf("[stage] other loaders' queues: animations %d, fn_80068420 %d\n", (int)rd32(0x80385C18u),
-           (int)rd32(0x80385DBCu));
-    /* loaded once the stage's own are all in (see fn_8001A128 below): a stage's bundle is a memory image
-     * that expects its packs at the start of the pack buffer, so nothing may go in before them */
-    g_story_char_wanted = 1;
+    printf("[stage] pack buffer %s: models %X of %X, motions %X of %X; errors %X %X %X\n", when, rd32(0x80385BF0u),
+           rd32(0x80385BE0u), rd32(0x80385F78u), rd32(0x80385F58u), rd32(0x80385BE8u), rd32(0x80385F44u), rd32(0x80385C28u));
 }
 
-/* Load the character's packs now, as VS mode does: from the disc, with the queue to themselves, waiting
- * until they're in (pumping the loads frame by frame, so the disc interrupts and load callbacks run). */
-static void story_char_load_now(Ctx *c) {
-    g_story_char_pending = 1;
-    uint8_t bundle = rd8(0x80386148u);
-    wr8(0x80386148u, 0);
-    story_char_queue(c); /* queues with the flag as it is now (0): from the disc */
+/* queue one character's packs; 0, or -1 when one doesn't fit */
+static int story_char_queue_one(Ctx *c, int ch, uint32_t stage) {
+    int16_t model = (int16_t)rd16(0x80229120u + 0x4C + ch * 2), motion = (int16_t)rd16(0x80229120u + 0x58 + ch * 2);
+    int16_t voice = (int16_t)rd16(0x80229120u + 0x64 + ch * 2);
+    /* missions whose own packs have the character's story models already: Slippy's in Mission 3, Krystal's in 6
+     * and 9. Mission 3 asks for Slippy's motions itself too, and must find them not loaded: a pack that's there is
+     * skipped without taking its entry from the mission's bundle (.fpc), and every entry after it goes wrong */
+    int has_model = (ch == 2 && stage == 9) || (ch == 3 && (stage == 19 || stage == 27)), has_motion = ch == 2 && stage == 9;
+    int r_voice, r_motion = 1, r_model = 1;
     Ctx saved = *c;
+    /* (the voice first, as VS does: its samples pass through the free part of the model buffer) */
+    c->r[3] = (uint32_t)(int32_t)voice;
+    c->r[4] = 0;
+    F_fn_80019344(c);
+    r_voice = (int)c->r[3];
+    *c = saved;
+    if (!has_motion) {
+        c->r[3] = (uint32_t)(int32_t)motion;
+        c->r[4] = 1; /* the story's set: mot_pack_0X_2 */
+        F_fn_800954EC(c);
+        r_motion = (int)c->r[3];
+        *c = saved;
+    }
+    if (!has_model) {
+        c->r[3] = (uint32_t)(int32_t)model;
+        c->r[4] = 0;
+        F_fn_80017958(c);
+        r_model = (int)c->r[3];
+        *c = saved;
+        if (r_model == 0) g_story_packs++;
+    }
+    printf("[stage] character %d's packs: voice %d (%d), motions %d (%d), models %d (%d)\n", ch, voice, r_voice, motion,
+           r_motion, model, r_model);
+    return r_voice < 0 || r_motion < 0 || r_model < 0 ? -1 : 0;
+}
+
+/* Load them now, as VS mode does: from the disc (0x80386148 clear: story stages take packs from the stage's
+ * bundle, which only has the mission's own), waiting until they're in (pumping the loads frame by frame, so the
+ * disc interrupts and load callbacks run). */
+static void story_char_load_now(Ctx *c, uint32_t stage) {
+    uint8_t bundle = rd8(0x80386148u);
+    Ctx saved = *c;
+    uint32_t used = rd32(0x80385BF0u), done = rd32(0x80385BE4u), size = rd32(0x80385BE0u); /* used: queued, done: loaded */
+    uint32_t room = 0x80000000u + PPC_MEM_SIZE - STORY_PILOT_ROOM - rd32(0x80385BDCu); /* as an offset in the buffer */
+    log_pack_buffer("before the pilot's");
+    wr32(0x80385BF0u, room);
+    wr32(0x80385BE4u, room);
+    wr32(0x80385BE0u, room + STORY_PILOT_ROOM);
+    wr8(0x80386148u, 0);
+    if (g_story_char > 0 && story_char_queue_one(c, g_story_char, stage)) {
+        printf("[stage] character %d's packs don't fit: player 1 stays Fox\n", g_story_char);
+        g_story_char = -1;
+        wr8(0x802A2CA3u, 0);
+        wr8(0x802A2E4Bu, 0);
+    }
+    if (g_story_char2 > 0 && g_story_char2 != g_story_char && story_char_queue_one(c, g_story_char2, stage)) {
+        printf("[stage] character %d's packs don't fit: player 2 stays Fox\n", g_story_char2);
+        g_story_char2 = -1;
+    }
     int frames = 0;
     for (; frames < 600; frames++) {
         c->lr = 0x8005ECA4u;
         F_fn_8001A24C(c); /* the load pump: the stage setup calls it every frame while it loads */
         *c = saved;
         c->lr = 0x8005ECA4u;
-        F_fn_8001A128(c);
-        if (c->r[3] == 0 && rd32(0x80385BECu) == 0) break;
+        F_fn_8001A128(c); /* bytes still to load; then the queues: models, voices, motions */
+        if (c->r[3] == 0 && !rd32(0x80385BECu) && !rd32(0x80385C18u) && !rd32(0x80385F74u)) break;
         *c = saved;
         c->lr = 0x8005ECA4u;
         F_VIWaitForRetrace(c);
@@ -963,118 +990,39 @@ static void story_char_load_now(Ctx *c) {
     /* the disc requests they used stay "done" (state 3) in the request table (96 slots of 0x44 at
      * 0x8029C640, state at +0x38); story stages never use it, and bundle-mode load callbacks that see
      * state 3 in their slot take the data for a disc read, so those slots are emptied again */
-    int cleared = 0;
     for (uint32_t i = 0; i < 96; i++) {
         uint32_t slot = 0x8029C640u + i * 0x44u;
-        if ((int16_t)rd16(slot + 0x38) == 3) { wr16(slot + 0x38, 0); cleared++; }
+        if ((int16_t)rd16(slot + 0x38) == 3) wr16(slot + 0x38, 0);
     }
-    printf("[stage] %d finished disc requests cleared\n", cleared);
     wr8(0x80386148u, bundle);
-    g_story_model_pack = -1; /* nothing extra to count from here on */
-    extern int g_story_bundle_restore;
-    g_story_bundle_restore = 0;  /* the flag is already back */
-    printf("[stage] character's assets loaded after %d frames\n", frames);
-    log_pack_buffer("with the character's");
+    printf("[stage] the pilot's packs loaded after %d frames\n", frames);
+    log_pack_buffer("with the pilot's");
+    if (rd32(0x80385BE8u) || rd32(0x80385F44u) || rd32(0x80385BECu) || rd32(0x80385F74u)) {
+        /* a pilot whose models didn't load would be invisible: Fox instead */
+        printf("[stage] the pilot's packs failed to load: Fox instead\n");
+        g_story_char = g_story_char2 = -1;
+        wr8(0x802A2CA3u, 0);
+        wr8(0x802A2E4Bu, 0);
+        wr32(0x80385BE8u, 0);
+        wr32(0x80385F44u, 0);
+    }
+    wr32(0x80385BE4u, done);
+    wr32(0x80385BF0u, used); /* the mission's own go where they always do */
+    wr32(0x80385BE0u, size);
     fflush(stdout);
 }
-static void story_char_queue_one(Ctx *c, int ch);
-static void story_char_queue(Ctx *c) {
-    if (!g_story_char_pending) return;
-    g_story_char_pending = 0;
-    if (g_story_char >= 1 && g_story_char <= 3) story_char_queue_one(c, g_story_char);
-    if (g_story_char2 >= 1 && g_story_char2 <= 3 && g_story_char2 != g_story_char) story_char_queue_one(c, g_story_char2);
-}
-static void story_char_queue_one(Ctx *c, int ch) {
-    log_pack_buffer("after the stage's assets");
-    int16_t model = (int16_t)rd16(0x80229120u + 0x40 + ch * 2), tex = (int16_t)rd16(0x80229120u + 0x58 + ch * 2);
-    int16_t anim = (int16_t)rd16(0x80229120u + 0x64 + ch * 2);
-    Ctx saved = *c;
-    /* 0x80386148 set (story stages): packs come from the stage's bundle (.fpc), which only has Fox's;
-     * cleared while these are queued, they're read from the disc as in VS mode */
-    uint8_t bundle = rd8(0x80386148u);
-    wr8(0x80386148u, 0);
-    c->r[3] = (uint32_t)(int32_t)model;
-    F_fn_80017958(c);
-    int r_model = (int)c->r[3];
-    *c = saved;
-    int r_tex = 0;
-    { /* the character's motions (mot_pack_0X_4) */
-        c->r[3] = (uint32_t)(int32_t)tex;
-        c->r[4] = 3;
-        F_fn_800954EC(c);
-        r_tex = (int)c->r[3];
-        printf("[stage] texture loader: error %d, queued %d, loaded %d, space used %X of %X\n",
-               (int)rd32(0x80385F44u), (int)rd32(0x80385F74u), (int)rd32(0x80385F4Cu), rd32(0x80385F78u),
-               rd32(0x80385F58u));
-        *c = saved;
-    }
-    c->r[3] = (uint32_t)(int32_t)anim;
-    F_fn_80019344(c);
-    int r_anim = (int)c->r[3];
-    *c = saved;
-    /* the flag goes back now; the load-finished callbacks (below) set it for each pack they handle */
-    wr8(0x80386148u, bundle);
-    g_story_bundle = bundle;
-    g_story_model_pack = model;
-    extern int g_story_bundle_restore;
-    g_story_bundle_restore = bundle + 1;
-    printf("[stage] queued character %d's assets: model pack %d (%d), textures %d (%d), animations %d (%d)\n", ch,
-           model, r_model, tex, r_tex, anim, r_anim);
-    log_pack_buffer("with the character's");
-    fflush(stdout);
+void rt_hook_8005ECA4(Ctx *c) {
+    if (!g_story_fresh) return;
+    g_story_fresh = 0;
+    story_char_load_now(c, c->r[3]);
 }
 
-void story_pack_done(void) { g_story_model_pack = -1; }
-
-/* fn_8001A128() -> bytes still to load; the stage setup waits until it's 0. In bundle mode (0x80386148,
- * story stages) it asks only the bundle system (fn_800C5468), otherwise it adds up the disc requests (96
- * slots of 0x44 at 0x8029C640: state at +0x38, 2 reading, 1 queued; size +0x14, done +0x18). Replaced
- * here to count both while another pilot's packs are coming from the disc in a story stage, so the
- * stage waits for them too; otherwise it does exactly what it did. Those packs are loaded once the
- * stage's own are all in. */
-HLE(fn_8001A128) {
-    story_char_queue(c);
-    int bundle = (int8_t)rd8(0x80386148u) != 0;
-    uint32_t sum = 0;
-    if (!bundle || g_story_model_pack >= 0)
-        for (uint32_t i = 0; i < 96; i++) {
-            uint32_t s = 0x8029C640u + i * 0x44u;
-            int16_t st = (int16_t)rd16(s + 0x38);
-            if (st == 2) sum += rd32(s + 0x14) - rd32(s + 0x18);
-            else if (st == 1) sum += rd32(s + 0x14);
-        }
-    if (bundle) {
-        uint32_t lr = c->lr;
-        c->lr = 0x8001A144u;
-        F_fn_800C5468(c);
-        c->lr = lr;
-        sum += c->r[3];
-    }
-    if (g_story_char_wanted && bundle && sum == 0 && rd32(0x80385BECu) == 0) {
-        g_story_char_wanted = 0; /* the stage's own packs are all in: now the character's */
-        log_pack_buffer("after the stage's");
-        Ctx saved = *c;
-        story_char_load_now(c);
-        *c = saved;
-        sum = 0;
-    }
-    c->r[3] = sum;
-}
+/* fn_80016ED0(n): the result screen (m3) takes the mission's model packs off again, all but the first n (1: the
+ * portraits are in it); the pilots' are below that one, so they stay too */
+void rt_hook_80016ED0(Ctx *c) { c->r[3] += (uint32_t)g_story_packs; }
 
 /* fn_80169524(model ID): the model registry search (101 hash buckets at 0x802FA458, each a search tree of
- * nodes {key, lower, higher, model}; 0x802FA5EC is the end marker). Mission 3's player (see
- * rt_hook_8005F470) draws Fox's story models; with another pilot they're looked up as that character's VS
- * ones: each character has four story models (tables 0x8022BE58 and 0x8022BE28, two IDs per character)
- * and four VS ones (0x8022BE40 and 0x8022BE10), and Fox's story model k becomes the character's VS model
- * k when that one is loaded. */
-static int model_registered(uint32_t id) {
-    uint32_t n = rd32(0x802FA458u + (id % 101u) * 4u);
-    for (int steps = 0; n && n != 0x802FA5ECu && steps < 4096; steps++) {
-        if (rd32(n) == id) return 1;
-        n = id > rd32(n) ? rd32(n + 4) : rd32(n + 8);
-    }
-    return 0;
-}
+ * nodes {key, lower, higher, model}; 0x802FA5EC is the end marker). */
 void rt_hook_80169524(Ctx *c) {
     static uint32_t trace_id = 1; /* SFA_TRACE_ID=<hex> (debugging): the guest call stack of each lookup of that ID */
     if (trace_id == 1) trace_id = getenv("SFA_TRACE_ID") ? (uint32_t)strtoul(getenv("SFA_TRACE_ID"), NULL, 16) : 0;
@@ -1096,37 +1044,7 @@ void rt_hook_80169524(Ctx *c) {
         for (int i = 0; i < nseen; i++) known |= seen[i] == key;
         if (!known && nseen < 64) { seen[nseen++] = key; printf("%s\n", line); fflush(stdout); }
     }
-    if (g_story_body_swap <= 0 || g_game_state < 12) return;
-    static const uint32_t story_t[2] = {0x8022BE58u, 0x8022BE28u}, vs_t[2] = {0x8022BE40u, 0x8022BE10u};
-    uint32_t id = c->r[3] & 0xFFFF;
-    for (int t = 0; t < 2; t++)
-        for (uint32_t k = 0; k < 2; k++)
-            if (id == rd16(story_t[t] + k * 2u)) {
-                uint32_t to = rd16(vs_t[t] + (uint32_t)g_story_body_swap * 4u + k * 2u);
-                if (model_registered(to)) c->r[3] = to;
-                return;
-            }
 }
-
-/* fn_80077F1C(player): the player draw. In story stages it draws player 1's second model (Fox's head
- * layer: his story body has a head of its own) through the head object at +0x104, only while that
- * object's fade (+0x1AC) is above 0.1 (it drops while aiming), with that fade in its alpha. Another story
- * pilot's second model is the whole head, so it's always drawn at full fade. */
-static int g_draw_char = -1; /* the character of the story player being drawn, when not Fox */
-void rt_hook_80077F1C(Ctx *c) {
-    uint32_t p = c->r[3], head = rd32(p + 0x104), port = rd8(p + 0x1FA);
-    g_draw_char = g_story_body_swap ? -1 : port == 0 ? g_story_char : port == 1 ? g_story_char2 : -1;
-    if (g_draw_char > 0 && head) wr32(head + 0x1AC, 0x3F800000u);
-}
-
-/* fn_8016106C(model ID, mode): sets the low bits of each of the model's materials (the cull mode, it seems).
- * Around player 1's head draw in story stages (calls at 0x800782BC and 0x80078304) it's 3 for the draw and
- * 1 after, for Fox's head layer; another story pilot's VS head shows its inside that way (the face from
- * behind), so it keeps mode 1. */
-void rt_hook_8016106C(Ctx *c) {
-    if (g_draw_char > 0 && c->lr == 0x800782C0u) c->r[4] = 1;
-}
-
 
 /* GXInitTexObj(obj, image, w, h, format, ...): SFA_TRACE_TEX=<hex image address> (debugging): the guest
  * call stack of each distinct place that sets up a texture object for that image */

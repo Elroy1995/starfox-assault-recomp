@@ -609,12 +609,13 @@ void rt_hook_801751BC(Ctx *c) {
 /* fn_80174078(size, a, b), from main at boot: allocates the display-list buffer (3 MB, split into two halves, one
  * frame each) and sets up the graphics. Two views of a big room (Mission 2's second part) overflow a 1.5 MB half
  * (measured 1.55 MB just before a crash; one view of a closing scene already takes 1.33 MB), and the frame's list
- * of display lists runs into garbage. The buffer is 8 MB in the top of the 32 MB the runtime maps,
+ * of display lists runs into garbage. The buffer is nearly 8 MB in the top of the 32 MB the runtime maps (the last
+ * STORY_PILOT_ROOM bytes are for the other story pilots' models: hle.c),
  * which the game (told it has 24 MB) never uses: 4 MB a frame. It's set up at boot whether or not anyone picks two
  * players later (the in-game "How many players?" comes before each mission). */
 int rt_skip_80174078(Ctx *c) {
     if (!part_on("BIGDL")) return 0;
-    uint32_t a = c->r[4], b = c->r[5], buf = 0x81800000u, size = 0x00800000u;
+    uint32_t a = c->r[4], b = c->r[5], buf = 0x81800000u, size = 0x00800000u - STORY_PILOT_ROOM;
     memset(ppc_ram(buf), 0, size);
     c->r[3] = buf;
     c->r[4] = size;
@@ -623,7 +624,7 @@ int rt_skip_80174078(Ctx *c) {
     c->r[4] = b;
     rt_call(c, 0x801766C0u);
     c->r[3] = 1;
-    printf("[coop] display-list buffer: %u MB at %08X (two halves, one frame each)\n", size >> 20, buf);
+    printf("[coop] display-list buffer: %u KB at %08X (two halves, one frame each)\n", size >> 10, buf);
     fflush(stdout);
     return 1;
 }
