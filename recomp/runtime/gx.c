@@ -711,6 +711,9 @@ typedef struct {
 } XfChannel;
 
 int g_widescreen;
+/* How much wider than 4:3 the picture is: 4:3 1, 16:9 4/3, 21:9 7/4. The 3D views are widened by this
+ * (gx.c, hle.c) and the EFB and picture are this much wider (video.c). */
+float wide_factor(void) { return g_widescreen == 2 ? 7.0f / 4.0f : g_widescreen ? 4.0f / 3.0f : 1.0f; }
 int g_tex_upscale; /* automatic texture upscaling: 1 (off), 2 or 4 times */
 
 typedef struct {
@@ -734,13 +737,18 @@ static void xf_setup(XfSetup *s, const RawVertex *first) {
     s->ortho = xf[0x1026] & 1;
     s->sx = xff(0x101A); s->sy = xff(0x101B); s->sz = xff(0x101C);
     s->ox = xff(0x101D) - 342; s->oy = xff(0x101E) - 342; s->oz = xff(0x101F);
-    /* widescreen: a perspective view over the whole screen sees 4/3 as far sideways (the picture is
-     * shown 4/3 as wide). Views into part of the screen (render-to-texture, split screen) keep theirs. */
+    /* widescreen: a perspective view over the whole screen sees wide_factor() as far sideways (the picture is
+     * shown that much wider). Views into part of the screen (render-to-texture, split screen) keep theirs. */
     if (g_widescreen && !s->ortho && s->sx * 2 >= EFB_WIDTH - 8) {
-        /* ...unless its projection is already 4/3 wider than the viewport (the gameplay and cutscene cameras,
-         * widened at their source: rt_hook_801803D0 in hle.c) */
+        /* ...unless its projection is already that much wider than the viewport (the gameplay and cutscene
+         * cameras, widened at their source: rt_hook_801803D0 in hle.c) */
         float vp = fabsf(s->sx / (s->sy != 0 ? s->sy : 1)), pr = fabsf(s->p[2] / (s->p[0] != 0 ? s->p[0] : 1));
-        if (pr < vp * 1.16f) { s->p[0] *= 0.75f; s->p[1] *= 0.75f; }
+        if (pr < vp * 1.16f) { float k = 1.0f / wide_factor(); s->p[0] *= k; s->p[1] *= k; }
+    }
+    /* 21:9: 2D (HUD, menus) keeps its 16:9 shape, centered; the extra width is for the 3D view. */
+    if (g_widescreen == 2 && s->ortho && s->sx * 2 >= EFB_WIDTH - 8) {
+        float k = 16.0f / 21.0f;
+        s->p[0] *= k; s->p[1] *= k;
     }
     s->turned = g_turned && !s->ortho && s->sx * 2 >= EFB_WIDTH - 8;
     s->cross = g_turned && s->ortho && g_turn.cross_dx != 0;

@@ -555,21 +555,25 @@ static int g_dump;
  * Guest-visible sizes stay the same; only the GL framebuffer, scissor, EFB copy textures and
  * presenting are scaled. 0 asked = from the window height at startup. */
 static int g_rs = 1, g_rs_asked = -1;
-/* Where the game's picture goes in the window: as big as fits, in the shape of a TV picture (4:3, or 16:9 in
- * widescreen). The game copies 448 lines, not 480, and a TV (or Dolphin) stretches them over its whole
+/* Where the game's picture goes in the window: as big as fits, in the shape of a TV picture (4:3, 16:9 or
+ * 21:9). The game copies 448 lines, not 480, and a TV (or Dolphin) stretches them over its whole
  * height; kept at their own shape they were a little wider than the TV's, so a 16:9 screen got bars above
- * and below. */
+ * and below. In 21:9, an ultrawide window (up to 2.5:1, e.g. 2560x1080 or 3440x1440) is filled exactly. */
 static void picture_rect(int ww, int wh, int *dx, int *dy, int *dw, int *dh) {
-    double ar = g_widescreen ? 16.0 / 9.0 : 4.0 / 3.0;
+    double ar = g_widescreen == 2 ? 21.0 / 9.0 : g_widescreen ? 16.0 / 9.0 : 4.0 / 3.0;
+    if (g_widescreen == 2 && wh > 0) {
+        double wa = (double)ww / wh;
+        if (wa > ar && wa <= 2.5) ar = wa;
+    }
     if (ww > wh * ar) { *dh = wh; *dw = (int)(wh * ar + 0.5); }
     else { *dw = ww; *dh = (int)(ww / ar + 0.5); }
     *dx = (ww - *dw) / 2; *dy = (wh - *dh) / 2;
 }
 
-/* Widescreen (g_widescreen, gx.c): the EFB is also 4/3 as wide, so the wider picture gets its own pixels.
- * Horizontal scale = g_xn / 3 (g_rs * 3, or g_rs * 4 in widescreen); SX maps EFB x to GL x. */
-static int g_xn = 3;
-#define SX(v) ((int)(((long)(v) * g_xn) / 3))
+/* Widescreen (g_widescreen, gx.c): the EFB is also wide_factor() as wide, so the wider picture gets its own
+ * pixels. Horizontal scale = g_xn / 12 (g_rs * 12 for 4:3, * 16 for 16:9, * 21 for 21:9); SX maps EFB x to GL x. */
+static int g_xn = 12;
+#define SX(v) ((int)(((long)(v) * g_xn) / 12))
 #define EFB_W SX(EFB_WIDTH)
 #define EFB_H (EFB_HEIGHT * g_rs)
 void video_set_res_scale(int s) { g_rs_asked = s; }
@@ -714,7 +718,7 @@ static const char *k_copy_fs =
     "float q(float v, float bits) { float n = exp2(bits) - 1.0; return floor(floor(v * 255.0 + 0.5) / exp2(8.0 - bits)) / n; }\n"
     "void main() {\n"
     "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
-    "    int sx = int(u_src.x) * u_xn / 3, sy = int(u_src.y) * u_scale;\n"
+    "    int sx = int(u_src.x) * u_xn / 12, sy = int(u_src.y) * u_scale;\n"
     "    vec4 c;\n"
     "    if (u_half != 0) {\n"
     "        int x = sx + p.x * 2, y = sy + p.y * 2;\n"
@@ -1021,13 +1025,13 @@ static void gl_setup(void) {
     if (g_rs > 6) g_rs = 6;
     if (g_rs < 1) g_rs = 1;
     for (;;) {
-        g_xn = g_rs * (g_widescreen ? 4 : 3);
+        g_xn = g_rs * (g_widescreen == 2 ? 21 : g_widescreen ? 16 : 12);
         if (g_rs == 1 || !max_tex || EFB_W <= max_tex) break;
         g_rs--;
     }
     const unsigned char *gpu = glGetString(0x1F01), *ver = glGetString(0x1F02); /* GL_RENDERER, GL_VERSION (a slow game may be on the wrong one) */
     printf("[video] graphics: %s, OpenGL %s\n", gpu ? (const char *)gpu : "?", ver ? (const char *)ver : "?");
-    printf("[video] internal resolution %dx (%dx%d)%s\n", g_rs, EFB_W, EFB_H, g_widescreen ? ", widescreen" : "");
+    printf("[video] internal resolution %dx (%dx%d)%s\n", g_rs, EFB_W, EFB_H, g_widescreen == 2 ? ", 21:9" : g_widescreen ? ", 16:9" : "");
     if (getenv("SFA_MSAA")) g_msaa_asked = atoi(getenv("SFA_MSAA"));
     GLint max_samples = 0, max_aniso = 0;
     glGetIntegerv(GL_MAX_SAMPLES, &max_samples);
@@ -1392,7 +1396,7 @@ static void render(GxFrame *f) {
                      GL_UNSIGNED_BYTE, tmp);
         for (uint32_t y = 0; y < r->h; y++) { /* GL rows are bottom-up */
             const uint8_t *row = tmp + (size_t)(rh - 1 - y * g_rs) * rw * 4;
-            if (g_xn == 3) memcpy(r->rgba + (size_t)y * r->w * 4, row, (size_t)r->w * 4);
+            if (g_xn == 12) memcpy(r->rgba + (size_t)y * r->w * 4, row, (size_t)r->w * 4);
             else
                 for (uint32_t x = 0; x < r->w; x++)
                     memcpy(r->rgba + ((size_t)y * r->w + x) * 4, row + (size_t)(SX(r->x + x) - SX(r->x)) * 4, 4);

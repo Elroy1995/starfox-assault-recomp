@@ -131,8 +131,9 @@ void video_menu_hint(const char *msg); /* a line of help over the picture while 
 int video_port_buttons(int port);
 int video_kbd_or_ctl_press(void); /* keyboard + one controller: 1 the keyboard holds A/START, 2 the controller */
 int video_pad_connected(int port);
-extern int g_widescreen;
-extern int g_tex_upscale; /* automatic texture upscaling: 0/1 off, 2 or 4 (xBR, texscale.c) */ /* 16:9: wider 3D views, shown 4/3 as wide (gx.c, video.c) */
+extern int g_widescreen; /* aspect ratio: 0 4:3, 1 16:9, 2 21:9 (wider 3D views, shown wider: gx.c, hle.c, video.c) */
+float wide_factor(void); /* how much wider than 4:3 the picture is: 1, 4/3 or 7/4 */
+extern int g_tex_upscale; /* automatic texture upscaling: 0/1 off, 2 or 4 (xBR, texscale.c) */
 void video_set_msaa(int samples); /* anti-aliasing: 0 off, 2, 4 or 8 samples; before video_start */
 void video_set_res_scale(int s); /* internal resolution: 1-6 times, 0 from the window; before video_start */
 void video_toast(const char *msg); /* a notice at the top of the window for a few seconds */
