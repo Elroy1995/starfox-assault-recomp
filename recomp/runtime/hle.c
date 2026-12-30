@@ -463,7 +463,7 @@ void rt_hook_80095750(Ctx *c) {
 
 /* Story pilots: the player picks a character before each story mission (video_pick_pilot, an overlay in
  * the game window) and plays that mission's parts on foot as them. Character IDs: 0 Fox, 1 Falco,
- * 2 Slippy, 3 Krystal, kept in the game info at +0x143 (0x802A2CA3, copy at +0x2EB), which VS mode's
+ * 2 Slippy, 3 Krystal, 4 Peppy, 5 Wolf, kept in the game info at +0x143 (0x802A2CA3, copy at +0x2EB), which VS mode's
  * character screen fills and player objects copy to +0x1FB.
  * - The disc has story models (nud/tex_pack_62-64) and story motions (mot_pack_0X_2) for each of them, made like
  *   Fox's, which the game never loads: they're loaded before the mission's own packs (rt_hook_8005ECA4), with a
@@ -481,8 +481,12 @@ int g_story_char2 = -1;                       /* story co-op: player 2's, when n
 static int story_char_two(void) { return g_story_char > 0 && g_story_char2 > 0 && g_story_char != g_story_char2; }
 static int g_pick_mission = -1, g_pick_char;  /* the mission picked for and its character */
 static int g_pick_char2;                      /* story co-op: player 2's character */
-static int g_pick_choice = -1, g_pick_choice2 = -1; /* the pickers' entries (4 = Random), remembered */
+static int g_pick_choice = -1, g_pick_choice2 = -1; /* the pickers' entries (0-5 the pilots, 6 = Random), remembered */
 static int g_pick_players;                    /* story co-op: the last "How many players?" answer (1 = two) */
+
+/* The file keeps 4 for Random, as it was before Peppy and Wolf (now 5 and 6 there) were added. */
+static int pick_from_file(int v) { return v == 4 ? 6 : v == 5 || v == 6 ? v - 1 : v >= 0 && v <= 3 ? v : 0; }
+static int pick_to_file(int v) { return v == 6 ? 4 : v >= 4 ? v + 1 : v; }
 
 static void pick_choice_load(void) {
     FILE *f = fopen("user/story_pilot.cfg", "r");
@@ -493,12 +497,12 @@ static void pick_choice_load(void) {
         if (fscanf(f, " players=%d", &g_pick_players) != 1) g_pick_players = 0;
         fclose(f);
     }
-    g_pick_choice = v >= 0 && v <= 4 ? v : 0;
-    g_pick_choice2 = v2 >= 0 && v2 <= 4 ? v2 : 0;
+    g_pick_choice = pick_from_file(v);
+    g_pick_choice2 = pick_from_file(v2);
 }
 static void pick_choice_save(void) {
     FILE *f = fopen("user/story_pilot.cfg", "w");
-    if (f) { fprintf(f, "choice=%d\nchoice2=%d\nplayers=%d\n", g_pick_choice, g_pick_choice2, g_pick_players); fclose(f); }
+    if (f) { fprintf(f, "choice=%d\nchoice2=%d\nplayers=%d\n", pick_to_file(g_pick_choice), pick_to_file(g_pick_choice2), g_pick_players); fclose(f); }
 }
 
 /* whether a story mission has a part played on foot (any stage of it whose +4 field is 0) */
@@ -542,8 +546,8 @@ void rt_hook_8005F470(Ctx *c) {
             if (two && g_menu_pick_split) video_set_keyboard_split(g_menu_pick_split); /* keyboard + one controller */
             if (g_menu_pick_two && mission == 2) video_toast("Mission 3 is for one player: player 2 joins again from Mission 4");
             if (mission_on_foot((int)mission)) {
-                g_pick_char = g_menu_pick_ch[0] >= 0 && g_menu_pick_ch[0] <= 3 ? g_menu_pick_ch[0] : 0;
-                if (two) g_pick_char2 = g_menu_pick_ch[1] >= 0 && g_menu_pick_ch[1] <= 3 ? g_menu_pick_ch[1] : 0;
+                g_pick_char = g_menu_pick_ch[0] >= 0 && g_menu_pick_ch[0] <= 5 ? g_menu_pick_ch[0] : 0;
+                if (two) g_pick_char2 = g_menu_pick_ch[1] >= 0 && g_menu_pick_ch[1] <= 5 ? g_menu_pick_ch[1] : 0;
             }
             printf("[stage] from Select Player: mission %d, pilot %d%s", (int)mission + 1, g_pick_char, two ? ", player 2: " : "");
             if (two) printf("%d", g_pick_char2);
@@ -564,8 +568,8 @@ void rt_hook_8005F470(Ctx *c) {
             g_pick_players = two;
             pick_choice_save();
             if (on_foot) {
-                g_pick_char = g_pick_choice == 4 ? (int)(clock() % 4) : g_pick_choice;
-                if (two) g_pick_char2 = g_pick_choice2 == 4 ? (int)((clock() / 3 + 1) % 4) : g_pick_choice2;
+                g_pick_char = g_pick_choice == 6 ? (int)(clock() % 6) : g_pick_choice;
+                if (two) g_pick_char2 = g_pick_choice2 == 6 ? (int)((clock() / 3 + 1) % 6) : g_pick_choice2;
             }
             printf("[stage] pilot for mission %d: %d (entry %d)", (int)mission + 1, g_pick_char, g_pick_choice);
             if (two) printf(", player 2: %d (entry %d)", g_pick_char2, g_pick_choice2);
@@ -580,12 +584,12 @@ void rt_hook_8005F470(Ctx *c) {
     if (!mission_on_foot((int)mission)) ch = ch2 = 0;
     int wing = rd16(0x80223564u + stage * 0x14) == 2, m3 = mission == 2;
     /* player 2 (story co-op, on-foot parts; Mission 3 is for one player) */
-    if (coop && ch2 >= 1 && ch2 <= 3 && !wing && !m3) {
+    if (coop && ch2 >= 1 && ch2 <= 5 && !wing && !m3) {
         g_story_char2 = ch2;
         g_story_char_on = 1;
         printf("[stage] player 2 is character %d\n", ch2);
     }
-    if (ch < 1 || ch > 3) ch = 0;
+    if (ch < 1 || ch > 5) ch = 0;
     if (ch) {
         g_story_char = ch;
         g_story_char_mission = (int)mission;
@@ -602,7 +606,7 @@ void rt_hook_8005F470(Ctx *c) {
  * showed the chosen pilot, but one that makes a new player (Mission 4's last, after the ride on Falco's
  * wing) made Fox. So once the setup has run for a stage of the pilot's mission, it's set again. */
 static void story_char_after_setup(void) {
-    if (g_story_char < 1 || g_story_char > 3) return;
+    if (g_story_char < 1 || g_story_char > 5) return;
     uint32_t stage = rd8(0x802A2B60u + 0x13C); /* (a retry of a later part starts the mission's first stage too) */
     if (rd8(0x802A2C9Du) != 0 || stage >= 0x20 || (int)rd8(0x80223560u + stage * 0x14) != g_story_char_mission) return;
     wr8(0x802A2CA3u, (uint8_t)g_story_char);

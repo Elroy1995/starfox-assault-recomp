@@ -81,7 +81,7 @@
 | 🎮 **Controllers** | Any SDL controller (the Steam Deck's own included) or keyboard, up to four players. |
 | 🤖 **VS bots** | Fill empty VS slots with computer players, pick their character and handicap; they pick up items, switch weapons, dodge, fly Arwings and drive the Landmaster. |
 | 🤝 **Story co-op** *(beta)* | Play the story with a friend on a split screen: pick **CO-OP MODE** on the title menu, and both players choose their pilot and ready up before each mission. Still in beta; Mission 3 is one player only. |
-| 🧑‍🚀 **Story as anyone** | Play the story missions' on-foot parts as Falco, Slippy or Krystal instead of Fox. |
+| 🧑‍🚀 **Story as anyone** | Play the story missions' on-foot parts as Falco, Slippy, Krystal, Peppy or Wolf instead of Fox. |
 | 🧩 **Mods** | Drop-in folders replace any of the game's files: models, textures, levels, music, text. |
 | 🖼️ **HD texture packs** | Dolphin texture packs work as they are. |
 | 🌐 **Online play** *(beta)* | VS matches over the internet for 2-4 players: Quick Match, public rooms and private codes. |

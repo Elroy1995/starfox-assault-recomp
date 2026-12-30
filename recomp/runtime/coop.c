@@ -214,7 +214,7 @@ int rt_skip_800796A4(Ctx *c) {
     c->r[4] = 1;
     /* player 2's pilot (hle.c: picked with player 1's, its packs loaded with the stage), else Fox */
     extern int g_story_char2;
-    c->r[5] = g_story_char2 >= 1 && g_story_char2 <= 3 ? (uint32_t)g_story_char2 : 0;
+    c->r[5] = g_story_char2 >= 1 && g_story_char2 <= 5 ? (uint32_t)g_story_char2 : 0;
     (void)ch;
     c->r[6] = pos2;
     c->r[7] = rot2;
@@ -664,6 +664,15 @@ int g_story_select_open; /* Select Player is open for a story mission (bots.c le
 static int g_ss_active, g_ss_done; /* g_ss_done: back on the story's screen 0x57, don't open Select Player again */
 static uint8_t g_ss_save[0x3C * 4];
 static uint32_t g_ss_np, g_ss_mode, g_ss_base;
+/* Select Player skips Peppy and Wolf until VS mode has unlocked them (the save's bytes for each); a story pilot
+ * needs no unlocking, so they're set while it's open for a mission and put back when it closes */
+#define SS_PEPPY 0x8029E522u
+#define SS_WOLF 0x8029E523u
+static uint8_t g_ss_unlock[2];
+static void ss_relock(void) {
+    wr8(SS_PEPPY, g_ss_unlock[0]);
+    wr8(SS_WOLF, g_ss_unlock[1]);
+}
 static uint32_t g_ss_anim[3]; /* the story page's animation (+0x88 done, +0x90 frame, +0x98 number), for backing out */
 static int g_ss_split; /* keyboard + one controller: 1 the keyboard is player 1, 2 the controller (video.c) */
 
@@ -677,6 +686,7 @@ static void ss_call(Ctx *c, uint32_t addr, uint32_t r3, uint32_t r4) {
 }
 
 static void ss_back_to_story(Ctx *c, uint32_t o, int screen) {
+    ss_relock();
     wr8(0x802995E0u + 0x1A, g_ss_np);
     wr8(0x802995E0u + 0x10, g_ss_mode);
     for (uint32_t k = 0; k < sizeof g_ss_save; k++) wr8(o + 0x2DC + k, g_ss_save[k]);
@@ -714,6 +724,10 @@ static void story_select(Ctx *c, uint32_t o) {
         wr8(0x802995E0u + 0x1A, 2);
         g_ss_mode = rd8(0x802995E0u + 0x10); /* the game mode: 2 = VS, which Select Player's pilot models need */
         wr8(0x802995E0u + 0x10, 2);
+        g_ss_unlock[0] = (uint8_t)rd8(SS_PEPPY);
+        g_ss_unlock[1] = (uint8_t)rd8(SS_WOLF);
+        wr8(SS_PEPPY, 1);
+        wr8(SS_WOLF, 1);
         /* VS mode's screen 0x2B (leaving stage select) sets up Select Player on the next update: the slots,
          * screen 6, page 3 and its animation, once +0x88 says the page's animation has played */
         wr32(o + 0x20, g_ss_base + M2_VS);
@@ -722,11 +736,13 @@ static void story_select(Ctx *c, uint32_t o) {
         g_ss_active = g_story_select_open = 1;
         g_ss_split = 0;
         g_menu_pick_valid = g_menu_pick_two = 0;
-        printf("[story-select] mission picked: Select Player opens\n");
+        printf("[story-select] mission picked: Select Player opens (VS mode has Peppy %s, Wolf %s)\n",
+               g_ss_unlock[0] ? "unlocked" : "locked", g_ss_unlock[1] ? "unlocked" : "locked");
         fflush(stdout);
         return;
     }
     if (strcmp(rt_func_containing(upd), "m2:fn_6_6918") != 0) { /* the menus moved on */
+        ss_relock();
         g_ss_active = g_story_select_open = 0;
         video_menu_hint("");
         video_set_keyboard_split(0);

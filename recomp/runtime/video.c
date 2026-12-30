@@ -1440,11 +1440,12 @@ const uint8_t *font_widths(void);
 #define GL_SRC_ALPHA 0x0302
 #define GL_ONE_MINUS_SRC_ALPHA 0x0303
 
-static const char *const k_pilots[5] = {"Fox", "Falco", "Slippy", "Krystal", "Random"};
+static const char *const k_pilots[] = {"Fox", "Falco", "Slippy", "Krystal", "Peppy", "Wolf", "Random"};
+enum { PILOT_RANDOM = 6, PILOT_ENTRIES = 7 };
 static volatile int g_pick_active, g_pick_sel, g_pick_mission, g_pick_player; /* (player: 0 one player, 1-2 co-op) */
 static char g_pick_note[64]; /* under the choices once confirmed (which pilot Random gave) */
 static const char *const *volatile g_pick_items = k_pilots;
-static volatile int g_pick_n = 5;
+static volatile int g_pick_n = PILOT_ENTRIES;
 static const char *volatile g_pick_head, *volatile g_pick_foot;
 
 static GLuint g_ui_prog, g_ui_vao, g_ui_vbo, g_ui_font;
@@ -1590,7 +1591,7 @@ static void draw_lobby(int ww, int wh) {
         ui_text_centered(g_lb.dev[i], mx, cy + 46 * s, 15 * s, faint, 0);
         if (joined) {
             if (g_lb.on_foot) {
-                const char *name = k_pilots[g_lb.sel[i] >= 0 && g_lb.sel[i] < 5 ? g_lb.sel[i] : 0];
+                const char *name = k_pilots[g_lb.sel[i] >= 0 && g_lb.sel[i] < PILOT_ENTRIES ? g_lb.sel[i] : 0];
                 ui_rect(x + 40 * s, cy + 82 * s, cw - 80 * s, 80 * s, ready ? card2 : accent);
                 ui_text_centered(name, mx, cy + 104 * s, 34 * s, white, 1);
                 if (!ready) {
@@ -1646,14 +1647,14 @@ static void draw_picker(int ww, int wh) {
                                           : "Choose your pilot",
                      cx, py + 52 * s, 40 * s, white, 1);
     int n = g_pick_n;
-    float bw = 168 * s, bh = 96 * s, gap = 18 * s, bx = cx - (n * bw + (n - 1) * gap) / 2,
+    float bw = 126 * s, bh = 96 * s, gap = 12 * s, bx = cx - (n * bw + (n - 1) * gap) / 2,
           by = py + 124 * s;
     for (int i = 0; i < n; i++) {
         float x = bx + i * (bw + gap);
         int on = i == g_pick_sel;
         if (on) ui_rect(x - 3 * s, by - 3 * s, bw + 6 * s, bh + 6 * s, edge);
         ui_rect(x, by, bw, bh, on ? accent : card);
-        ui_text_centered(g_pick_items[i], x + bw / 2, by + bh / 2 - 15 * s, 30 * s, on ? white : muted, on);
+        ui_text_centered(g_pick_items[i], x + bw / 2, by + bh / 2 - 13 * s, 26 * s, on ? white : muted, on);
     }
     if (g_pick_note[0]) ui_text_centered(g_pick_note, cx, by + bh + 34 * s, 24 * s, white, 1);
     else ui_text_centered("Left / Right  choose        A / START  confirm", cx, by + bh + 38 * s, 18 * s, faint, 0);
@@ -1818,8 +1819,8 @@ static void present_picker(void) {
 }
 
 /* Called by the game thread before a story mission (hle.c): shows the picker until the player confirms
- * and returns the character (0 Fox, 1 Falco, 2 Slippy, 3 Krystal). *choice is the highlighted entry on
- * entry (4 = Random) and the confirmed one on return. */
+ * and returns the character (0 Fox, 1 Falco, 2 Slippy, 3 Krystal, 4 Peppy, 5 Wolf). *choice is the highlighted
+ * entry on entry (6 = Random) and the confirmed one on return. */
 int video_pick_pilot(int mission, int *choice) { return video_pick_pilot_for(mission, choice, 0); }
 
 /* shows the entries until the controller on port confirms one, and returns it */
@@ -1887,12 +1888,12 @@ int video_pad_connected(int port) {
 int video_pick_pilot_for(int mission, int *choice, int player) {
     g_pick_mission = mission;
     g_pick_player = player;
-    g_pick_sel = *choice >= 0 && *choice < 5 ? *choice : 0;
+    g_pick_sel = *choice >= 0 && *choice < PILOT_ENTRIES ? *choice : 0;
     g_pick_note[0] = 0;
     pick_loop(player == 2 ? 1 : 0);
     int sel = g_pick_sel, ch = sel;
-    if (sel == 4) {
-        ch = (int)(SDL_GetPerformanceCounter() % 4);
+    if (sel == PILOT_RANDOM) {
+        ch = (int)(SDL_GetPerformanceCounter() % PILOT_RANDOM);
         snprintf(g_pick_note, sizeof g_pick_note, "Random pick: %s", k_pilots[ch]);
         SDL_Delay(1200);
     }
@@ -1904,15 +1905,15 @@ int video_pick_pilot_for(int mission, int *choice, int player) {
 /* The story lobby before a mission (hle.c). Player 1 is the keyboard and the first controller together, player 2
  * the second controller, who presses A to join. With the keyboard and only one controller, whichever of the two
  * player 1 uses first is theirs and the other one can join as player 2. Each player picks a pilot (on_foot: the
- * mission has parts on foot; entries 0-4 as in k_pilots, 4 Random) and readies up; once every player who joined
+ * mission has parts on foot; entries as in k_pilots, the last one Random) and readies up; once every player who joined
  * is ready the mission starts (alone: after 3 s, in which player 2 can still join, or at once on START). coop: 0 one player only (no join), 1 player 2 may join, 2 player 2 has joined already (testing).
  * Returns 1 for two players, and sets the keyboard split to match. */
 int video_story_lobby(int mission, int on_foot, int coop, int *choice1, int *choice2) {
     memset(&g_lb, 0, sizeof g_lb);
     g_lb.mission = mission;
     g_lb.on_foot = on_foot;
-    g_lb.sel[0] = *choice1 >= 0 && *choice1 < 5 ? *choice1 : 0;
-    g_lb.sel[1] = *choice2 >= 0 && *choice2 < 5 ? *choice2 : 0;
+    g_lb.sel[0] = *choice1 >= 0 && *choice1 < PILOT_ENTRIES ? *choice1 : 0;
+    g_lb.sel[1] = *choice2 >= 0 && *choice2 < PILOT_ENTRIES ? *choice2 : 0;
     g_lb.joined[0] = 1;
     g_lb.joined[1] = coop == 2;
     g_lb.countdown = -1;
@@ -1998,7 +1999,7 @@ int video_story_lobby(int mission, int on_foot, int coop, int *choice1, int *cho
                 if (pressed & BTN_B) g_lb.ready[i] = 0;
                 else if (pressed & BTN_START) go_now = 1; /* (not A: mashing it shouldn't skip player 2's chance) */
             } else {
-                if (dir && dir != prevdir[i] && on_foot) g_lb.sel[i] = (g_lb.sel[i] + dir + 5) % 5;
+                if (dir && dir != prevdir[i] && on_foot) g_lb.sel[i] = (g_lb.sel[i] + dir + PILOT_ENTRIES) % PILOT_ENTRIES;
                 if (pressed & (BTN_A | BTN_START)) g_lb.ready[i] = 1;
                 else if ((pressed & BTN_B) && i == 1) { g_lb.joined[1] = 0; printf("[video] lobby: player 2 left\n"); }
             }
