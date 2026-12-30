@@ -56,7 +56,7 @@ int launcher_tex_upscale(void); /* the saved texture upscaling: 0 off, 2 or 4 */
 void input_load_mappings(void);
 void input_generic_mapping(int device_index);
 int launcher_msaa(void); /* the saved anti-aliasing: MSAA samples, 0 off */
-int launcher_widescreen(void); /* the saved aspect: 0 4:3, 1 16:9 */
+int launcher_widescreen(void); /* the saved aspect: 0 4:3, 1 16:9, 2 21:9 */
 int launcher_coop(void); /* the saved story co-op choice: 1 two players */
 int launcher_draw_far(void); /* the saved draw distance: 1 far (3 times the game's) */
 int launcher_language(void); /* the saved language for the European disc (0 English, 1 German, ...) */

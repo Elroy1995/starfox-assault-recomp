@@ -571,7 +571,7 @@ static int check_disc(const char *path, char *msg, size_t n) {
 static char g_disc[1024];
 static int g_fullscreen;
 static int g_fps60; /* frame rate: 0 the game's own, 1 60 fps */
-static int g_wide;  /* aspect ratio: 0 4:3, 1 16:9 (widescreen) */
+static int g_wide;  /* aspect ratio: 0 4:3, 1 16:9, 2 21:9 (widescreen) */
 static int g_aa;    /* anti-aliasing: 0 off, or MSAA 2, 4, 8 samples */
 static const int k_aa_value[4] = {0, 2, 4, 8};
 static int aa_index(int v) { for (int i = 0; i < 4; i++) if (k_aa_value[i] == v) return i; return 0; }
@@ -600,7 +600,7 @@ static void load_settings(void) {
         if (!strncmp(line, "disc=", 5)) snprintf(g_disc, sizeof g_disc, "%s", line + 5);
         else if (!strncmp(line, "fullscreen=", 11)) g_fullscreen = atoi(line + 11) != 0;
         else if (!strncmp(line, "fps60=", 6)) g_fps60 = atoi(line + 6) != 0;
-        else if (!strncmp(line, "widescreen=", 11)) g_wide = atoi(line + 11) != 0;
+        else if (!strncmp(line, "widescreen=", 11)) { g_wide = atoi(line + 11); if (g_wide < 0 || g_wide > 2) g_wide = g_wide != 0; }
         else if (!strncmp(line, "tex_upscale=", 12)) g_up = k_up_value[up_index(atoi(line + 12))];
         else if (!strncmp(line, "msaa=", 5)) g_aa = k_aa_value[aa_index(atoi(line + 5))];
         else if (!strncmp(line, "res=", 4)) { g_res = atoi(line + 4); if (g_res < 0 || g_res > 4) g_res = 0; }
@@ -641,7 +641,7 @@ int launcher_msaa(void) {
     return g_aa;
 }
 
-/* The saved aspect ratio: 1 widescreen (16:9). */
+/* The saved aspect ratio: 0 4:3, 1 16:9, 2 21:9. */
 int launcher_widescreen(void) {
     load_settings();
     return g_wide;
@@ -1233,7 +1233,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
     int screen = SCREEN_MAIN, sel = disc_ok ? ITEM_PLAY : ITEM_DISC, bsel = 0, scroll = 0, result = 0;
     int stick_held = 0, msg_ok = disc_ok, dialog_open = 0, pad_input = 0, focus_visible = 0, hover = -1, bhover = -1;
     float hov[ITEM_COUNT] = {0}, seg_pos = g_fullscreen ? 1.0f : 0.0f, fps_pos = g_fps60 ? 1.0f : 0.0f, fade = 0;
-    float res_pos = (float)res_index(g_res), wide_pos = g_wide ? 1.0f : 0.0f, coop_pos = g_coop ? 1.0f : 0.0f, dist_pos = g_far ? 1.0f : 0.0f, aa_pos = (float)aa_index(g_aa), up_pos = (float)up_index(g_up);
+    float res_pos = (float)res_index(g_res), wide_pos = (float)g_wide, coop_pos = g_coop ? 1.0f : 0.0f, dist_pos = g_far ? 1.0f : 0.0f, aa_pos = (float)aa_index(g_aa), up_pos = (float)up_index(g_up);
     int net_sel = 0, net_busy = 0, net_hover = -1; /* Online page: row 0 host, 1 join */
     int msel = 0, mscroll = 0, mhover = -1; /* Mods page: the row chosen (the last row opens the folder) */
     #define mods_rows() (mods_count() + (in_game_mode() ? 0 : 1))
@@ -1422,7 +1422,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     if (hit == ITEM_COOP && e.type == SDL_MOUSEBUTTONDOWN)
                         coop_click = inside(L.coop_seg, mx, my) ? (mx >= L.coop_seg.x + L.coop_seg.w / 2) : !g_coop;
                     if (hit == ITEM_WIDE && e.type == SDL_MOUSEBUTTONDOWN)
-                        wide_click = inside(L.wide_seg, mx, my) ? (mx >= L.wide_seg.x + L.wide_seg.w / 2) : !g_wide;
+                        wide_click = inside(L.wide_seg, mx, my) ? (int)((mx - L.wide_seg.x) * 3 / L.wide_seg.w) : (g_wide + 1) % 3;
                     if (hit == ITEM_AA && e.type == SDL_MOUSEBUTTONDOWN)
                         aa_click = inside(L.aa_seg, mx, my) ? (int)((mx - L.aa_seg.x) * 4 / L.aa_seg.w) : (aa_index(g_aa) + 1) % 4;
                     if (hit == ITEM_UP && e.type == SDL_MOUSEBUTTONDOWN)
@@ -1595,9 +1595,9 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 } else if (sel == ITEM_FPS && (side > 0) != g_fps60) {
                     g_fps60 = side > 0;
                     save_settings();
-                } else if (sel == ITEM_WIDE && (side > 0) != g_wide) {
-                    g_wide = side > 0;
-                    save_settings();
+                } else if (sel == ITEM_WIDE) {
+                    int i = g_wide + (side > 0 ? 1 : -1);
+                    if (i >= 0 && i <= 2) { g_wide = i; save_settings(); }
                 } else if (sel == ITEM_LANG && g_disc_pal) {
                     g_lang = (g_lang + (side > 0 ? 1 : 4)) % 5;
                     save_settings();
@@ -1647,7 +1647,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                     save_settings();
                     break;
                 case ITEM_WIDE:
-                    g_wide = !g_wide;
+                    g_wide = (g_wide + 1) % 3;
                     save_settings();
                     break;
                 case ITEM_LANG:
@@ -1872,7 +1872,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
             for (int i = 0; i < ITEM_COUNT; i++) hov[i] = approach(hov[i], hover == i ? 1.0f : 0.0f, dt, 14);
             seg_pos = approach(seg_pos, g_fullscreen ? 1.0f : 0.0f, dt, 16);
             fps_pos = approach(fps_pos, g_fps60 ? 1.0f : 0.0f, dt, 16);
-            wide_pos = approach(wide_pos, g_wide ? 1.0f : 0.0f, dt, 16);
+            wide_pos = approach(wide_pos, (float)g_wide, dt, 16);
             coop_pos = approach(coop_pos, g_coop ? 1.0f : 0.0f, dt, 16);
             dist_pos = approach(dist_pos, g_far ? 1.0f : 0.0f, dt, 16);
             aa_pos = approach(aa_pos, (float)aa_index(g_aa), dt, 16);
@@ -1918,18 +1918,21 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 panel(r, card, 10, mix(C_CARD, C_CARD_HI, hov[item]), mix(C_FRAME_DIM, C_FRAME, hov[item]));
                 text_vc(r, row == 4 ? "Draw distance" : row == 3 ? "Story co-op" : row == 2 ? "Aspect ratio" : row ? "Frame rate" : "Display", card.x + 24, card.y, card.h, 17, C_TEXT, 0);
                 if (row == 1) text_vc(r, "Experimental", card.x + 132, card.y, card.h, 13, C_FAINT, 0);
-                if (row == 2) text_vc(r, "16:9 widens the view", card.x + 140, card.y, card.h, 13, C_FAINT, 0);
+                if (row == 2) text_vc(r, "Widens the view", card.x + 140, card.y, card.h, 13, C_FAINT, 0);
                 if (row == 3) text_vc(r, "Controller 2 joins on foot", card.x + 140, card.y, card.h, 13, C_FAINT, 0);
                 if (row == 4) text_vc(r, "Far enemies stay in view", card.x + 156, card.y, card.h, 13, C_FAINT, 0);
                 FOCUS(item, 12);
                 rrect(r, seg, 10, C_TRACK);
-                SDL_FRect knob = {seg.x + 4 + pos * (seg.w / 2 - 4), seg.y + 4, seg.w / 2 - 4, seg.h - 8};
+                int n = row == 2 ? 3 : 2; /* (the aspect ratio has three positions: 4:3, 16:9, 21:9) */
+                SDL_FRect knob = n == 2 ? (SDL_FRect){seg.x + 4 + pos * (seg.w / 2 - 4), seg.y + 4, seg.w / 2 - 4, seg.h - 8}
+                                        : (SDL_FRect){seg.x + 4 + pos * ((seg.w - 8) / 3), seg.y + 4, (seg.w - 8) / 3, seg.h - 8};
                 rrect(r, knob, 7, C_ACCENT);
-                const char *opt[2] = {row == 4 ? "Normal" : row == 3 ? "Off" : row == 2 ? "4:3" : row ? "Original" : "Window",
-                                      row == 4 ? "Far" : row == 3 ? "2 players" : row == 2 ? "16:9" : row ? "60 fps" : "Fullscreen"};
-                for (int k = 0; k < 2; k++) {
-                    float cx = seg.x + seg.w / 4 + k * seg.w / 2, w = text_w(opt[k], 15, 0);
-                    float on = k ? pos : 1 - pos;
+                const char *opt[3] = {row == 4 ? "Normal" : row == 3 ? "Off" : row == 2 ? "4:3" : row ? "Original" : "Window",
+                                      row == 4 ? "Far" : row == 3 ? "2 players" : row == 2 ? "16:9" : row ? "60 fps" : "Fullscreen",
+                                      "21:9"};
+                for (int k = 0; k < n; k++) {
+                    float cx = seg.x + seg.w / (2.0f * n) + k * (seg.w / (float)n), w = text_w(opt[k], 15, 0);
+                    float d = pos - k, on = n == 2 ? (k ? pos : 1 - pos) : (d < 0 ? 1 + d : 1 - d);
                     text_vc(r, opt[k], cx - w / 2, seg.y, seg.h, 15, mix(C_MUTED, C_TEXT, on), on > 0.5f);
                 }
             }
@@ -1948,7 +1951,7 @@ int launcher_run(const char *found_disc, int *fullscreen_io, char *disc_out, siz
                 text_vc(r, row == 2 ? "Textures" : row ? "Anti-aliasing" : "Resolution", card.x + 24, card.y, card.h, 17, C_TEXT, 0);
                 if (row == 2) snprintf(tmp, sizeof tmp, "%s", g_up ? "Upscaled (xBR)" : "Original");
                 else if (row) snprintf(tmp, sizeof tmp, "%s", g_aa ? "Smooths edges (MSAA)" : "Jagged edges");
-                else if (g_res) snprintf(tmp, sizeof tmp, "%dx%d", (g_wide ? 2560 : 1920) * g_res / 3, 480 * g_res);
+                else if (g_res) snprintf(tmp, sizeof tmp, "%dx%d", (g_wide == 2 ? 3360 : g_wide ? 2560 : 1920) * g_res / 3, 480 * g_res);
                 else snprintf(tmp, sizeof tmp, "Fits the screen");
                 text_vc(r, tmp, card.x + (row == 2 ? 114 : row ? 140 : 132), card.y, card.h, 13, C_FAINT, 0);
                 FOCUS(item, 10);

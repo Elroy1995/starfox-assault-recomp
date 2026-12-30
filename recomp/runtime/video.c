@@ -47,6 +47,7 @@ typedef ptrdiff_t GLsizeiptr, GLintptr;
     X(GLint, glGetUniformLocation, GLuint, const GLchar *) X(void, glUniform1i, GLint, GLint) \
     X(void, glUniform1f, GLint, GLfloat) X(void, glGenBuffers, GLsizei, GLuint *) \
     X(void, glUniform4fv, GLint, GLsizei, const GLfloat *) X(void, glUniform2f, GLint, GLfloat, GLfloat) \
+    X(void, glUniform4f, GLint, GLfloat, GLfloat, GLfloat, GLfloat) \
     X(void, glBindBuffer, GLenum, GLuint) X(void, glBufferData, GLenum, GLsizeiptr, const void *, GLenum) \
     X(void, glGenVertexArrays, GLsizei, GLuint *) X(void, glBindVertexArray, GLuint) \
     X(void, glEnableVertexAttribArray, GLuint) X(void, glGetIntegerv, GLenum, GLint *) \
@@ -73,6 +74,7 @@ GL_FUNCS(GL_DECLARE)
 #define GL_COLOR_BUFFER_BIT 0x4000
 #define GL_DEPTH_BUFFER_BIT 0x0100
 #define GL_TRIANGLES 0x0004
+#define GL_TRIANGLE_STRIP 0x0005
 #define GL_LINES 0x0001
 #define GL_POINTS 0x0000
 #define GL_DEPTH_TEST 0x0B71
@@ -553,21 +555,25 @@ static int g_dump;
  * Guest-visible sizes stay the same; only the GL framebuffer, scissor, EFB copy textures and
  * presenting are scaled. 0 asked = from the window height at startup. */
 static int g_rs = 1, g_rs_asked = -1;
-/* Where the game's picture goes in the window: as big as fits, in the shape of a TV picture (4:3, or 16:9 in
- * widescreen). The game copies 448 lines, not 480, and a TV (or Dolphin) stretches them over its whole
+/* Where the game's picture goes in the window: as big as fits, in the shape of a TV picture (4:3, 16:9 or
+ * 21:9). The game copies 448 lines, not 480, and a TV (or Dolphin) stretches them over its whole
  * height; kept at their own shape they were a little wider than the TV's, so a 16:9 screen got bars above
- * and below. */
+ * and below. In 21:9, an ultrawide window (up to 2.5:1, e.g. 2560x1080 or 3440x1440) is filled exactly. */
 static void picture_rect(int ww, int wh, int *dx, int *dy, int *dw, int *dh) {
-    double ar = g_widescreen ? 16.0 / 9.0 : 4.0 / 3.0;
+    double ar = g_widescreen == 2 ? 21.0 / 9.0 : g_widescreen ? 16.0 / 9.0 : 4.0 / 3.0;
+    if (g_widescreen == 2 && wh > 0) {
+        double wa = (double)ww / wh;
+        if (wa > ar && wa <= 2.5) ar = wa;
+    }
     if (ww > wh * ar) { *dh = wh; *dw = (int)(wh * ar + 0.5); }
     else { *dw = ww; *dh = (int)(ww / ar + 0.5); }
     *dx = (ww - *dw) / 2; *dy = (wh - *dh) / 2;
 }
 
-/* Widescreen (g_widescreen, gx.c): the EFB is also 4/3 as wide, so the wider picture gets its own pixels.
- * Horizontal scale = g_xn / 3 (g_rs * 3, or g_rs * 4 in widescreen); SX maps EFB x to GL x. */
-static int g_xn = 3;
-#define SX(v) ((int)(((long)(v) * g_xn) / 3))
+/* Widescreen (g_widescreen, gx.c): the EFB is also wide_factor() as wide, so the wider picture gets its own
+ * pixels. Horizontal scale = g_xn / 12 (g_rs * 12 for 4:3, * 16 for 16:9, * 21 for 21:9); SX maps EFB x to GL x. */
+static int g_xn = 12;
+#define SX(v) ((int)(((long)(v) * g_xn) / 12))
 #define EFB_W SX(EFB_WIDTH)
 #define EFB_H (EFB_HEIGHT * g_rs)
 void video_set_res_scale(int s) { g_rs_asked = s; }
@@ -712,7 +718,7 @@ static const char *k_copy_fs =
     "float q(float v, float bits) { float n = exp2(bits) - 1.0; return floor(floor(v * 255.0 + 0.5) / exp2(8.0 - bits)) / n; }\n"
     "void main() {\n"
     "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
-    "    int sx = int(u_src.x) * u_xn / 3, sy = int(u_src.y) * u_scale;\n"
+    "    int sx = int(u_src.x) * u_xn / 12, sy = int(u_src.y) * u_scale;\n"
     "    vec4 c;\n"
     "    if (u_half != 0) {\n"
     "        int x = sx + p.x * 2, y = sy + p.y * 2;\n"
@@ -733,6 +739,26 @@ static const char *k_copy_fs =
     "    else if (u_mode == 12) o = vec4(vec3(c.g), c.b);\n"
     "    else o = c;\n"
     "}\n";
+
+/* Present: the EFB picture drawn as a textured quad into the window's back buffer. Used when the
+ * window's default framebuffer is multisampled (a driver's antialiasing override): a single-sampled
+ * FBO can't be blitted into a multisampled one (GL_INVALID_OPERATION), but drawing into it is fine. */
+static GLuint g_present_prog, g_present_vao;
+static GLint g_present_u_dst, g_present_u_src, g_present_u_screen, g_present_u_efb;
+static int g_present_quad;
+static const char *k_present_vs =
+    "#version 330 core\n"
+    "uniform vec4 u_dst, u_src; uniform vec2 u_screen, u_efb; out vec2 v_uv;\n"
+    "void main() {\n"
+    "    vec2 p = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);\n"
+    "    vec2 px = u_dst.xy + p * u_dst.zw;\n"
+    "    gl_Position = vec4(px / u_screen * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    v_uv = (u_src.xy + p * (u_src.zw - u_src.xy)) / u_efb;\n"
+    "}\n";
+static const char *k_present_fs =
+    "#version 330 core\n"
+    "in vec2 v_uv; uniform sampler2D u_tex; out vec4 o;\n"
+    "void main() { o = vec4(texture(u_tex, v_uv).rgb, 1.0); }\n";
 static uint32_t g_ntextures;
 
 /* ---- TEV: one generated fragment shader per distinct GxTevConfig ------------------------------- */
@@ -999,13 +1025,13 @@ static void gl_setup(void) {
     if (g_rs > 6) g_rs = 6;
     if (g_rs < 1) g_rs = 1;
     for (;;) {
-        g_xn = g_rs * (g_widescreen ? 4 : 3);
+        g_xn = g_rs * (g_widescreen == 2 ? 21 : g_widescreen ? 16 : 12);
         if (g_rs == 1 || !max_tex || EFB_W <= max_tex) break;
         g_rs--;
     }
     const unsigned char *gpu = glGetString(0x1F01), *ver = glGetString(0x1F02); /* GL_RENDERER, GL_VERSION (a slow game may be on the wrong one) */
     printf("[video] graphics: %s, OpenGL %s\n", gpu ? (const char *)gpu : "?", ver ? (const char *)ver : "?");
-    printf("[video] internal resolution %dx (%dx%d)%s\n", g_rs, EFB_W, EFB_H, g_widescreen ? ", widescreen" : "");
+    printf("[video] internal resolution %dx (%dx%d)%s\n", g_rs, EFB_W, EFB_H, g_widescreen == 2 ? ", 21:9" : g_widescreen ? ", 16:9" : "");
     if (getenv("SFA_MSAA")) g_msaa_asked = atoi(getenv("SFA_MSAA"));
     GLint max_samples = 0, max_aniso = 0;
     glGetIntegerv(GL_MAX_SAMPLES, &max_samples);
@@ -1045,6 +1071,8 @@ static void gl_setup(void) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, EFB_W, EFB_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenRenderbuffers(1, &g_efb_depth);
     glBindRenderbuffer(GL_RENDERBUFFER, g_efb_depth);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, EFB_W, EFB_H);
@@ -1083,7 +1111,58 @@ static void gl_setup(void) {
     glUniform1i(glGetUniformLocation(g_copy_prog, "u_xn"), g_xn);
     glUniform1i(glGetUniformLocation(g_copy_prog, "u_top"), EFB_H - 1);
     glGenFramebuffers(1, &g_copy_fbo);
+
+    /* the window's default framebuffer: a driver's antialiasing override can make it multisampled,
+     * and then the EFB picture has to be drawn into it instead of blitted */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    GLint fb_samples = 0;
+    glGetIntegerv(0x80A9 /*GL_SAMPLES*/, &fb_samples);
+    g_present_quad = fb_samples > 0;
+    if (g_present_quad) {
+        printf("[video] window framebuffer is %dx multisampled: presenting with a quad\n", fb_samples);
+        g_present_prog = glCreateProgram();
+        glAttachShader(g_present_prog, compile(GL_VERTEX_SHADER, k_present_vs));
+        glAttachShader(g_present_prog, compile(GL_FRAGMENT_SHADER, k_present_fs));
+        glLinkProgram(g_present_prog);
+        glUseProgram(g_present_prog);
+        glUniform1i(glGetUniformLocation(g_present_prog, "u_tex"), 0);
+        g_present_u_dst = glGetUniformLocation(g_present_prog, "u_dst");
+        g_present_u_src = glGetUniformLocation(g_present_prog, "u_src");
+        g_present_u_screen = glGetUniformLocation(g_present_prog, "u_screen");
+        g_present_u_efb = glGetUniformLocation(g_present_prog, "u_efb");
+        glGenVertexArrays(1, &g_present_vao);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, g_draw_fbo);
+}
+
+/* the EFB picture (sx, sy, sw, sh in EFB pixels, y down) into the window's back buffer at (dx, dy, dw, dh) */
+static void present_picture(int ww, int wh, int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh) {
+    int gy0 = (EFB_HEIGHT - (sy + sh)) * g_rs, gy1 = (EFB_HEIGHT - sy) * g_rs;
+    if (!g_present_quad) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(SX(sx), gy0, SX(sx + sw), gy1, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        return;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, ww, wh);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glColorMask(1, 1, 1, 1);
+    glUseProgram(g_present_prog);
+    glUniform4f(g_present_u_dst, (float)dx, (float)dy, (float)dw, (float)dh);
+    glUniform4f(g_present_u_src, (float)SX(sx), (float)gy0, (float)SX(sx + sw), (float)gy1);
+    glUniform2f(g_present_u_screen, (float)ww, (float)wh);
+    glUniform2f(g_present_u_efb, (float)EFB_W, (float)EFB_H);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_efb_color);
+    glBindVertexArray(g_present_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(g_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    glEnable(GL_SCISSOR_TEST);
 }
 
 /* GL texture for GxTexture id, (re)allocated at w x h; returns its name. */
@@ -1317,7 +1396,7 @@ static void render(GxFrame *f) {
                      GL_UNSIGNED_BYTE, tmp);
         for (uint32_t y = 0; y < r->h; y++) { /* GL rows are bottom-up */
             const uint8_t *row = tmp + (size_t)(rh - 1 - y * g_rs) * rw * 4;
-            if (g_xn == 3) memcpy(r->rgba + (size_t)y * r->w * 4, row, (size_t)r->w * 4);
+            if (g_xn == 12) memcpy(r->rgba + (size_t)y * r->w * 4, row, (size_t)r->w * 4);
             else
                 for (uint32_t x = 0; x < r->w; x++)
                     memcpy(r->rgba + ((size_t)y * r->w + x) * 4, row + (size_t)(SX(r->x + x) - SX(r->x)) * 4, 4);
@@ -1345,7 +1424,7 @@ static void render(GxFrame *f) {
     glClear(GL_COLOR_BUFFER_BIT);
     int dx, dy, dw, dh;
     picture_rect(ww, wh, &dx, &dy, &dw, &dh);
-    glBlitFramebuffer(SX(sx), gy0, SX(sx + sw), gy1, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    present_picture(ww, wh, sx, sy, sw, sh, dx, dy, dw, dh);
 
     frame_overlay(ww, wh, dx, dy, dw, dh);
     draw_toast(ww, wh);
@@ -1791,7 +1870,7 @@ static void present_picker(void) {
     glClear(GL_COLOR_BUFFER_BIT);
     int dx, dy, dw, dh;
     picture_rect(ww, wh, &dx, &dy, &dw, &dh);
-    glBlitFramebuffer(SX(sx), gy0, SX(sx + sw), gy1, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    present_picture(ww, wh, sx, sy, sw, sh, dx, dy, dw, dh);
     if (!g_pick_active && g_overlay_fn) {
         g_overlay_fn(ww, wh);
         if (g_dump) dump_window("overlay", ww, wh); /* --dump-frames: the overlay too, twice a second */
@@ -2041,6 +2120,8 @@ static int render_thread(void *arg) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
     g_window = SDL_CreateWindow("Star Fox: Assault (recompiled)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                 g_window_w, g_window_h,
                                 SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |

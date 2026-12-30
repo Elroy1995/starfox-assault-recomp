@@ -76,7 +76,7 @@
 |---|---|
 | 🖥️ **Native on PC** | Windows, Linux and the Steam Deck, with an OpenGL renderer built for the GameCube's graphics. |
 | 🔍 **Sharper picture** | 1x–4x resolution (or match your screen), anti-aliasing up to 8x, and optional xBR texture upscaling. |
-| 📺 **Widescreen** | 16:9 shows more to the sides, including in split screen. |
+| 📺 **Widescreen** | 16:9 or 21:9 shows more to the sides, including in split screen. |
 | ⚡ **60 fps** | Flight missions run at 60 like the original; an option runs on-foot missions and VS at 60 too. |
 | 🎮 **Controllers** | Any SDL controller (the Steam Deck's own included) or keyboard, up to four players. |
 | 🤖 **VS bots** | Fill empty VS slots with computer players, pick their character and handicap; they pick up items, switch weapons, dodge, fly Arwings and drive the Landmaster. |

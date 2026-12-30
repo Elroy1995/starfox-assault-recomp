@@ -37,7 +37,11 @@ static void lock(Mutex *m) { AcquireSRWLockExclusive(m); }
 static void unlock(Mutex *m) { ReleaseSRWLockExclusive(m); }
 static void wait(Cond *cv, Mutex *m) { SleepConditionVariableSRW(cv, m, INFINITE, 0); }
 static void broadcast(Cond *cv) { WakeAllConditionVariable(cv); }
+#if defined(_MSC_VER) && !defined(__clang__)
 #define THREAD_LOCAL __declspec(thread)
+#else
+#define THREAD_LOCAL _Thread_local /* (clang for MinGW ignores __declspec(thread)) */
+#endif
 #else
 #include <pthread.h>
 typedef pthread_mutex_t Mutex;

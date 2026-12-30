@@ -91,7 +91,7 @@ static uint64_t g_hash_mine[HSLOTS], g_hash_theirs[HSLOTS][4];
 static uint32_t g_hash_frame[HSLOTS], g_theirs_frame[HSLOTS][4]; /* frame + 1 */
 static unsigned g_desyncs;
 static int g_net_fps60 = -1; /* a joining player: the host's 60 fps setting */
-static int g_net_wide = -1;  /* and its 16:9 setting (widescreen widens the game's own camera, so all must match) */
+static int g_net_wide = -1;  /* and its aspect setting (widescreen widens the game's own camera, so all must match) */
 extern int g_widescreen;
 
 /* connecting, for the start screen: 0 idle, 1 under way, 2 connected (start the game), -1 failed */
@@ -277,7 +277,7 @@ static int send_setup(sock_t s, int fps60, int players, int slot) {
     char names[16][260];
     int nf = list_card_files(names, 16);
     extern double g_draw_distance; /* hle.c: it changes the game's own memory, so everyone takes the host's (+1: 0 = not sent) */
-    uint8_t set[8] = {(uint8_t)(fps60 > 0), (uint8_t)g_delay, (uint8_t)players, (uint8_t)slot, (uint8_t)(g_widescreen != 0),
+    uint8_t set[8] = {(uint8_t)(fps60 > 0), (uint8_t)g_delay, (uint8_t)players, (uint8_t)slot, (uint8_t)g_widescreen,
                       (uint8_t)((getenv("SFA_DRAW_DISTANCE") ? atof(getenv("SFA_DRAW_DISTANCE")) : g_draw_distance) > 1.0 ? 2 : 1)};
     if (send_msg(s, MSG_SETTINGS, set, sizeof set) < 0) return -1;
     for (int i = 0; i < nf; i++) {
@@ -914,7 +914,7 @@ int netplay_init(void) {
         if (g_ns_state != 2) return -1;
     }
     if (!g_host && g_net_fps60 >= 0) g_force_60fps = g_net_fps60; /* the host's setting */
-    if (!g_host && g_net_wide >= 0) g_widescreen = g_net_wide;       /* and its aspect */
+    if (!g_host && g_net_wide >= 0) g_widescreen = g_net_wide > 2 ? 1 : g_net_wide; /* and its aspect */
     g_netplay = 1;
     g_det = 1;
     printf("[netplay] playing as player %d of %d, input delay %d frames\n", g_me + 1, g_players, g_delay);

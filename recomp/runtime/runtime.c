@@ -1325,7 +1325,7 @@ int main(int argc, char **argv) {
     if (!testing && !run_selftest) video_set_res_scale(launcher_res_scale()); /* SFA_RES_SCALE wins (video.c) */
     if (!testing && !run_selftest) g_widescreen = launcher_widescreen();
     if (!testing && !run_selftest) video_set_msaa(launcher_msaa()); /* SFA_MSAA wins (video.c) */
-    if (getenv("SFA_WIDESCREEN")) g_widescreen = atoi(getenv("SFA_WIDESCREEN")) != 0;
+    if (getenv("SFA_WIDESCREEN")) { g_widescreen = atoi(getenv("SFA_WIDESCREEN")); if (g_widescreen < 0 || g_widescreen > 2) g_widescreen = g_widescreen != 0; }
     if (!testing && !run_selftest) g_tex_upscale = launcher_tex_upscale();
     if (getenv("SFA_TEX_UPSCALE")) g_tex_upscale = atoi(getenv("SFA_TEX_UPSCALE"));
     if (g_tex_upscale != 2 && g_tex_upscale != 4) g_tex_upscale = 1;

@@ -264,7 +264,7 @@ static int g_solo;              /* solo_view has set 0x80385D38 */
 static int bot_mask(void);
 /* Netplay: every machine shows its own player over the whole screen. The copies must stay identical (the game
  * keeps things like screen positions per view in memory), so the game runs the same everywhere: every player's
- * view is laid out as the whole screen (rectangle, zoom), all are drawn in full and widened alike for 16:9
+ * view is laid out as the whole screen (rectangle, zoom), all are drawn in full and widened alike for the wider picture
  * (hle.c: wide_view), and what differs is only which view's drawing is shown: the others' draws are recorded
  * but not drawn (see "Whose drawing it is" below), and 0x80385D38 (one view's HUD) names this machine's player.
  * SFA_VS_SPLIT=1 keeps the split screen. */
