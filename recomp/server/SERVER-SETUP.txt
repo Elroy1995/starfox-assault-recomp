@@ -53,6 +53,8 @@ Looking after it
 ----------------
 - Its log:            ssh -i ... ubuntu@1.2.3.4 "sudo journalctl -u sfa-rooms -n 100"
 - Update the server:  copy the new room_server.py over (scp as above) and run setup-server.sh again.
+- Post public rooms in Discord: copy discord-webhook.sh over too before running setup-server.sh, then run
+  ssh -t -i ... ubuntu@1.2.3.4 "sudo sfa-discord-webhook" and paste the channel's webhook address once.
 - Oracle may stop a free server it thinks is idle (little CPU use for a week); it emails first. If it
   happens, start it again on its page in the console: the room server starts with it. The Public IP
   stays the same while the instance exists.

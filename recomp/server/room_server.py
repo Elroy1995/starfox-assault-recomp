@@ -16,11 +16,14 @@ Game messages (types 1-5) are passed on unchanged.
 """
 import argparse
 import asyncio
+import json
 import logging
 import random
 import secrets
 import struct
 import time
+import urllib.error
+import urllib.request
 
 # game messages (netplay.c), passed between a started room's players
 GAME_TYPES = {1, 2, 3, 4, 5, 7, 8, 10}  # 7: MSG_STATS, 8: MSG_LAG, 10: MSG_TPING
@@ -924,16 +927,132 @@ def local_addresses():
     return found
 
 
+class Discord:
+    """Posts in a Discord channel when a public room opens, so others know to join (--discord-webhook-file). One
+    message per room, changed as players join, the match starts or the room closes. Players' names aren't posted.
+
+    The webhook's address is a secret (whoever has it can post): it's only in that file, and never logged. The file
+    may be written or removed while the server runs."""
+    OPEN_S = 10         # a room is posted once it has been open this long: many are closed again within seconds
+    HOST_GAP_S = 300    # one address gets at most one new message in this time
+    GAP_S = 15          # ...and everyone together
+    TICK_S = 3
+
+    def __init__(self, server, path):
+        self.server = server
+        self.path = path
+        self.posts = {}         # room -> [message ID, the text it has]
+        self.seen = set()       # rooms posted or left out
+        self.hosts = {}         # address -> when it last got a message
+        self.last = -1e9
+        self.quiet_until = 0.0  # Discord asked to wait, or an error
+
+    def url(self):
+        try:
+            with open(self.path, encoding="ascii") as f:
+                u = f.read().strip()
+        except (OSError, ValueError):
+            return None
+        ok = ("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/", "http://127.0.0.1:")
+        return u if u.startswith(ok) and not any(ch.isspace() for ch in u) else None
+
+    def request(self, method, url, text):
+        """(in a thread) the reply, or None; never raises"""
+        body = json.dumps({"content": text, "allowed_mentions": {"parse": []}}).encode()
+        req = urllib.request.Request(url, body, {"Content-Type": "application/json", "User-Agent": "sfa-room-server/1.0"},
+                                     method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read(65536) or b"{}")
+        except urllib.error.HTTPError as e:
+            wait = 60.0
+            if e.code == 429:
+                try:
+                    wait = min(600.0, max(1.0, float(e.headers.get("Retry-After", "60"))))
+                except ValueError:
+                    pass
+            self.quiet_until = time.monotonic() + wait
+            log.info("discord: error %d; trying again in %d s", e.code, wait)
+            return {} if method == "PATCH" and e.code == 404 else None  # (someone deleted the message)
+        except Exception as e:  # (the kind only: the text could hold the address)
+            self.quiet_until = time.monotonic() + 60
+            log.info("discord: %s; trying again in 60 s", type(e).__name__)
+            return None
+
+    def text(self, room):
+        """what the room's message should say, and whether that's its last"""
+        when = "<t:%d:R>" % int(room.created)
+        if room.started or room.launching:
+            return "\U0001F680 **Match started** with %d players (room opened %s)" % (
+                len(room.slots) or len(room.players), when), True
+        if self.server.rooms.get(room.code) is not room:
+            return "\u26AA Room closed (it opened %s)" % when, True
+        ver = "".join(ch for ch in (room.players[0].version or "") if ch.isalnum() or ch in ".-")
+        n = len(room.players)
+        return ("\U0001F7E2 **A public VS room is open!** %d of %d players%s\nJoin from **VS Mode > Online**: Quick Match, "
+                "Browse Rooms, or the code **%s**. You need version %s. Opened %s." % (
+                    n, room.max, "" if n < room.max else " (full)", room.code, ver or "?", when)), False
+
+    async def tick(self):
+        url = self.url()
+        now = time.monotonic()
+        if not url or now < self.quiet_until:
+            return
+        base, _, query = url.partition("?")
+        thread = "".join("&" + q for q in query.split("&") if q.startswith("thread_id="))
+        loop = asyncio.get_running_loop()
+        for room, post in list(self.posts.items()):
+            text, last = self.text(room)
+            if text != post[1]:
+                got = await loop.run_in_executor(None, self.request, "PATCH", "%s/messages/%s%s" % (
+                    base, post[0], thread.replace("&", "?", 1)), text)
+                if got is None:
+                    return  # again later
+                post[1] = text
+            if last:
+                del self.posts[room]
+        self.seen &= set(self.server.rooms.values())
+        self.hosts = {ip: t for ip, t in self.hosts.items() if now - t < self.HOST_GAP_S}
+        for room in list(self.server.rooms.values()):
+            if (not room.public or not room.open() or room in self.seen or time.time() - room.created < self.OPEN_S
+                    or now - self.last < self.GAP_S):
+                continue
+            host = room.players[0].ip
+            if host in self.hosts:
+                continue
+            text, _ = self.text(room)
+            got = await loop.run_in_executor(None, self.request, "POST", base + "?wait=true" + thread, text)
+            if not got or not str(got.get("id", "")).isdigit():
+                return
+            self.seen.add(room)
+            self.hosts[host] = self.last = now
+            self.posts[room] = [str(got["id"]), text]
+            log.info("room %s: posted in Discord", room.code)
+            return  # (one a tick)
+
+    async def run(self):
+        while True:
+            try:
+                await self.tick()
+            except Exception as e:
+                log.info("discord: %s", type(e).__name__)
+            await asyncio.sleep(self.TICK_S)
+
+
 async def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=47821)
     ap.add_argument("--no-hint", action="store_true", help="don't print the addresses to enter (a cloud server's are private)")
+    ap.add_argument("--discord-webhook-file", metavar="FILE", help="a file with a Discord webhook's address: public "
+                    "rooms are posted there as they open")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     srv = Server()
     server = await asyncio.start_server(srv.serve_client, args.host, args.port)
     log.info("room server listening on %s:%d", args.host, args.port)
+    if args.discord_webhook_file:
+        srv.discord = asyncio.ensure_future(Discord(srv, args.discord_webhook_file).run())
     addrs = local_addresses()
     if addrs and args.host in ("0.0.0.0", "") and not args.no_hint:
         print()

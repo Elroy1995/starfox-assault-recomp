@@ -47,6 +47,10 @@ if ! id "$USER_NAME" >/dev/null 2>&1; then
 fi
 run mkdir -p "$DIR"
 run install -o root -g root -m 0644 "$HERE/room_server.py" "$DIR/room_server.py"
+run install -d -o root -g "$USER_NAME" -m 0750 /etc/sfa-rooms   # (the Discord webhook's address, if there is one)
+if [ -f "$HERE/discord-webhook.sh" ]; then
+    run install -o root -g root -m 0755 "$HERE/discord-webhook.sh" /usr/local/sbin/sfa-discord-webhook
+fi
 
 echo "== Service"
 UNIT=/etc/systemd/system/sfa-rooms.service
@@ -58,7 +62,7 @@ Wants=network-online.target
 [Service]
 User=$USER_NAME
 Group=$USER_NAME
-ExecStart=/usr/bin/env python3 -u $DIR/room_server.py --host 0.0.0.0 --port $PORT --no-hint
+ExecStart=/usr/bin/env python3 -u $DIR/room_server.py --host 0.0.0.0 --port $PORT --no-hint --discord-webhook-file /etc/sfa-rooms/discord-webhook
 Restart=always
 RestartSec=3
 # it needs nothing but its port
