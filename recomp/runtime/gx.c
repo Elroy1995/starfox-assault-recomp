@@ -493,7 +493,9 @@ static void current_state(GxState *s) {
     s->z_enable = zm & 1;
     s->z_func = (zm >> 1) & 7;
     s->z_update = (zm >> 4) & 1;
-    s->cull = 0; /* culling disabled during bring-up */
+    static int no_cull = -1; /* SFA_NO_CULL=1 (testing): both sides of every surface, as before v0.2.38 */
+    if (no_cull < 0) no_cull = getenv("SFA_NO_CULL") != NULL;
+    s->cull = no_cull ? 0 : (bp[0x00] >> 14) & 3; /* GEN_MODE; Krystal's hair has a lining where its outside is */
     uint32_t tl = bp[0x20], br = bp[0x21];
     int x0 = (int)((tl >> 12) & 0x7FF) - 342, y0 = (int)(tl & 0x7FF) - 342;
     int x1 = (int)((br >> 12) & 0x7FF) - 342, y1 = (int)(br & 0x7FF) - 342;
@@ -722,7 +724,7 @@ typedef struct {
     XfLight light[8];
     uint32_t ntexgen;
     struct { int src_row, proj, abc1; } tg[8];
-    int turned, cross;
+    int turned;
     GxTurn turn; /* (aim.c) */
 } XfSetup;
 static int g_turned;
@@ -743,8 +745,7 @@ static void xf_setup(XfSetup *s, const RawVertex *first) {
         if (pr < vp * 1.16f) { s->p[0] *= 0.75f; s->p[1] *= 0.75f; }
     }
     s->turned = g_turned && !s->ortho && s->sx * 2 >= EFB_WIDTH - 8;
-    s->cross = g_turned && s->ortho && g_turn.cross_dx != 0;
-    if (s->turned || s->cross) s->turn = g_turn;
+    if (s->turned) s->turn = g_turn;
     /* channel controls: 0 MatSrc, 1 LightFunc, 2-5 lights 0-3, 6 AmbSrc, 7-8 DiffuseAtten,
      * 9 AttnEnable, 10 AttnSelect (1 = spot), 11-14 lights 4-7 */
     s->any_light = 0;
@@ -930,21 +931,18 @@ static void transform(const XfSetup *s, const uint32_t *mx, const uint32_t *mn, 
     }
 }
 
-/* Instant aim: the crosshair sits where the player's body points, which leads the view in a turn, so it moves with
- * the turned view, and the charge gauge and the ammunition beside it do too. They're told by their size and place:
- * quads up to 80 x 80 pixels (every weapon's were measured) around that point. */
-static void cross_quad(const XfSetup *s, GxVertex *v) {
-    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
-    for (int i = 0; i < 4; i++) {
-        float x = (v[i].x + 1) * (EFB_WIDTH / 2), y = (1 - v[i].y) * (EFB_HEIGHT / 2);
-        if (x < x0) x0 = x;
-        if (x > x1) x1 = x;
-        if (y < y0) y0 = y;
-        if (y > y1) y1 = y;
-    }
-    float w = x1 - x0, h = y1 - y0;
-    if (w < 4 || w > 88 || h < 4 || h > 90 || y0 < 95 || y1 > 262 || fabsf((x0 + x1) / 2 - s->turn.cross_x) > 96) return;
-    for (int i = 0; i < 4; i++) v[i].x += s->turn.cross_dx * (2.0f / EFB_WIDTH);
+/* Instant aim: the crosshair and the markers on other players are flat pictures placed for the view the game has, so they move with
+ * the turned one (aim.c). They're told by where the game wrote them. Returns whether the draw at p moves. */
+static int turn_move(uint32_t p, float *dx, float *dy) {
+    if (!g_turned || !g_turn.nmove || !(xf[0x1026] & 1)) return 0;
+    p &= 0x3FFFFFF;
+    for (int i = 0; i < g_turn.nmove; i++)
+        if (p >= g_turn.move[i].lo && p < g_turn.move[i].hi) {
+            *dx = g_turn.move[i].dx * (2.0f / EFB_WIDTH);
+            *dy = g_turn.move[i].dy * (-2.0f / EFB_HEIGHT);
+            return 1;
+        }
+    return 0;
 }
 
 /* Render state is rebuilt only when a BP register changes (or a new frame starts); each rebuild
@@ -963,9 +961,10 @@ static void gx_drain(void);
  * register the console doesn't have. */
 #define BP_HIDE 0x7Fu
 static uint8_t g_hide;
-void gx_hide(int on) {
+static uint8_t g_drop_frame; /* the frame being built isn't to be shown */
+void gx_hide(int on) { /* 1, or 3: and the whole frame isn't shown (the last one stays) */
     gx_fifo_write(0x61, 1);
-    gx_fifo_write(BP_HIDE << 24 | (on ? 1u : 0u), 4);
+    gx_fifo_write(BP_HIDE << 24 | ((uint32_t)on & 3u), 4);
 }
 #define BP_TURN 0x7Eu /* the same way: which of g_turns (0: none) */
 static GxTurn g_turns[64];
@@ -1145,6 +1144,8 @@ typedef struct {
     uint32_t scale_need;        /* texcoords to rescale (see texcoord_scale_factors) */
     float ks[8], kt[8];
     uint8_t opcode;
+    int moved;                  /* (turn_move) */
+    float dx, dy;
     GxFrame *frame;             /* the frame its vertices go to */
 } VtxJob;
 
@@ -1192,7 +1193,7 @@ static void run_job(const VtxJob *jb, JobBuf *b) {
         read_vertex(rc, s + i * size, &b->raw[i]);
         transform(xs, mx, mx + MTX_PT_WORDS, &b->raw[i], &b->vs[i]);
     }
-    if (xs->cross && jb->count == 4) cross_quad(xs, b->vs);
+    if (jb->moved) for (uint32_t i = 0; i < jb->count; i++) { b->vs[i].x += jb->dx * b->vs[i].w; b->vs[i].y += jb->dy * b->vs[i].w; }
     for (uint32_t c = 0; jb->scale_need && c < 8; c++) {
         if (!(jb->scale_need & (1u << c))) continue;
         for (uint32_t i = 0; i < jb->count; i++) { b->vs[i].uv[c][0] *= jb->ks[c]; b->vs[i].uv[c][1] *= jb->kt[c]; }
@@ -1363,6 +1364,9 @@ static void draw(uint8_t opcode, uint32_t p, uint32_t count) {
     GxPrimKind kind;
     uint32_t n = prim_out_count(opcode, count, &kind);
     if (!n) return; /* nothing to draw (the caller skips the vertex data) */
+    static int hidden_too = -1; /* another player's view (netplay): not shown, so its vertices needn't be worked out */
+    if (hidden_too < 0) hidden_too = getenv("SFA_GX_HIDDEN") != NULL; /* (testing) as before */
+    if (g_hide && !hidden_too) return;
     GxFrame *f = frame();
     static int defer = -1;
     if (defer < 0) defer = !getenv("SFA_GX_DEFER") || atoi(getenv("SFA_GX_DEFER")) != 0;
@@ -1385,7 +1389,8 @@ static void draw(uint8_t opcode, uint32_t p, uint32_t count) {
             if (i == 0 && xs_serial != g_xf_serial) { xf_setup(&xs, &raw[0]); xs_serial = g_xf_serial; }
             transform(&xs, xf, &xf[0x400], &raw[i], &vs[i]);
         }
-        if (xs.cross && count == 4) cross_quad(&xs, vs);
+        float dx, dy;
+        if (turn_move(p, &dx, &dy)) for (uint32_t i = 0; i < count; i++) { vs[i].x += dx * vs[i].w; vs[i].y += dy * vs[i].w; }
         float ks[8], kt[8];
         uint32_t need = texcoord_scale_factors(ks, kt);
         for (uint32_t c = 0; need && c < 8; c++) {
@@ -1434,6 +1439,7 @@ static void draw(uint8_t opcode, uint32_t p, uint32_t count) {
     jb->mx = g_nmx - 1;
     jb->opcode = opcode;
     jb->frame = f;
+    jb->moved = turn_move(p, &jb->dx, &jb->dy);
     jb->scale_need = texcoord_scale_factors(jb->ks, jb->kt);
     copy_vertex_bytes(g_bytes + g_nbytes, p, count * size);
     g_nbytes += count * size;
@@ -1656,6 +1662,8 @@ static void efb_copy(uint32_t v) {
         }
         g_sc_nwrites = 0;
         g_hide = 0;
+        f->drop = g_drop_frame;
+        g_drop_frame = 0;
         if (g_turned) { g_turned = 0; g_xf_serial++; }
             upscale_collect(f);
         g_frame = NULL;
@@ -1682,7 +1690,7 @@ static void efb_copy(uint32_t v) {
 static void bp_write(uint32_t word) {
     uint32_t reg = word >> 24, val = word & 0xFFFFFF;
     if (reg == 0xFE) { bp_mask = val; return; }
-    if (reg == BP_HIDE) { g_hide = val & 1; return; }
+    if (reg == BP_HIDE) { g_hide = val & 1; if (val & 2) g_drop_frame = 1; return; }
     if (reg == BP_TURN) {
         g_turned = (val & 63) != 0;
         if (g_turned) g_turn = g_turns[val & 63];

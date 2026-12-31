@@ -11,7 +11,7 @@
  * angle between them each frame. The body's and the camera's real directions and the body's rate are read from the
  * game every frame, and only the frames still on their way are worked out, so no error builds up. When the game
  * turns less than it should (being knocked down, dead, paused), g_gain follows it. In a vehicle or through a scope
- * nothing is predicted. */
+ * nothing is predicted. With Z held (standing and aiming) x turns the same way; y, which tilts the view, isn't predicted. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,8 +37,11 @@ static float g_shown, g_step; /* the direction shown last (degrees), and how far
 static int g_showing;
 static float g_cross_now, g_cross_then; /* the crosshair in the game's view, and in the turned one */
 #define DEG 57.29578f
-/* the crosshair's place, measured: pixels (of 640) from the middle for that lead (degrees) and turn rate (a frame) */
-static float cross(float lag, float rate, int f60) { return f60 ? -8.1f * lag - 21.8f * rate : -8.6f * lag - 5.6f * rate; }
+/* the crosshair's place, measured: pixels (of 640) from the middle for that lead (degrees) and turn rate (a frame);
+ * the 16:9 picture is 4/3 as wide, so there it's 3/4 as many */
+static float cross(float lag, float rate, int f60) {
+    return (f60 ? -8.1f * lag - 21.8f * rate : -8.6f * lag - 5.6f * rate) * (g_widescreen ? 0.75f : 1);
+}
 
 static int rate60(void) { return rd32(0x80385AF4u) != 30; }
 /* the turn rate a controller state asks for */
@@ -111,6 +114,120 @@ static float predict(uint32_t obj, int port, int on_foot) {
 }
 
 int g_instant_aim = 1;
+
+/* The flat pictures that go with this player's view: where in the frame's drawing the game wrote them (hle_overrides.txt),
+ * noted as it draws the view, and what they're placed by. */
+static uint32_t g_me_view = 99;
+static struct { uint32_t lo, hi; } g_at_cross, g_at_spark;
+#define MARKS 16
+static struct { uint32_t lo, hi; float p[3]; } g_mark[MARKS]; /* on a place in the world: the lock-on ring, others' diamonds */
+static int g_nmark, g_lock; /* (g_lock: 1 + which is the ring) */
+static float g_cross_x, g_view_m[16]; /* the crosshair's x; the game's view of the world */
+static uint32_t dl_now(void) { return rd32(rd32(0x80386AF0u) + 8) & 0x3FFFFFFu; }
+void aim_view_begin(int port) { /* bots.c: this player's view is about to be updated */
+    uint32_t me = rd32(0x80385D38u) - 1u;
+    if ((uint32_t)port != me) return;
+    g_me_view = me;
+    memset(&g_at_cross, 0, sizeof g_at_cross);
+    memset(&g_at_spark, 0, sizeof g_at_spark);
+    g_nmark = g_lock = 0;
+}
+static int my_view(void) {
+    extern int g_net_solo;
+    return g_net_solo && g_game_state == 22 && rd32(0x80385B14u) == g_me_view && g_me_view + 1 == rd32(0x80385D38u);
+}
+int rt_skip_800335CC(Ctx *c) {
+    static int inside;
+    if (inside || !my_view()) return 0;
+    uint32_t lo = dl_now();
+    inside = 1;
+    rt_call(c, 0x800335CCu); /* (the function itself: this hook lets it run while inside) */
+    inside = 0;
+    uint32_t hi = dl_now();
+    if (hi > lo) { g_at_cross.lo = lo; g_at_cross.hi = hi; }
+    return 1;
+}
+/* runs fn, which draws something on the place in the world at `at` */
+static void draw_mark(Ctx *c, uint32_t fn, uint32_t at) {
+    float p[3];
+    for (uint32_t i = 0; i < 3; i++) p[i] = rdfl(at + 4 * i);
+    for (uint32_t i = 0; i < 16; i++) { /* the world to the view (0x802FA2B0), then to the screen (0x802FA270) */
+        g_view_m[i] = 0;
+        for (uint32_t k = 0; k < 4; k++) g_view_m[i] += rdfl(0x802FA2B0u + 16 * (i / 4) + 4 * k) * rdfl(0x802FA270u + 16 * k + 4 * (i % 4));
+    }
+    uint32_t lo = dl_now();
+    rt_call(c, fn);
+    uint32_t hi = dl_now();
+    if (hi <= lo || g_nmark == MARKS) return;
+    g_mark[g_nmark].lo = lo; g_mark[g_nmark].hi = hi;
+    memcpy(g_mark[g_nmark++].p, p, sizeof p);
+}
+int rt_skip_800372E0(Ctx *c) {
+    static int inside;
+    if (inside || !my_view()) return 0;
+    if (c->lr != 0x80033C24u) {
+        if (c->lr == 0x80033C50u) g_cross_x = (float)(int32_t)c->r[4];
+        return 0;
+    }
+    int n = g_nmark;
+    inside = 1;
+    draw_mark(c, 0x800372E0u, c->r[1] + 0x50);
+    inside = 0;
+    if (g_nmark > n) g_lock = g_nmark;
+    return 1;
+}
+int rt_skip_8005AE7C(Ctx *c) {
+    static int inside;
+    if (inside || !my_view() || !ppc_is_ram(c->r[4])) return 0;
+    inside = 1;
+    draw_mark(c, 0x8005AE7Cu, c->r[4]);
+    inside = 0;
+    return 1;
+}
+int rt_skip_800EA074(Ctx *c) {
+    static int inside;
+    if (inside || !my_view()) return 0;
+    uint32_t lo = dl_now();
+    inside = 1;
+    rt_call(c, 0x800EA074u);
+    inside = 0;
+    uint32_t hi = dl_now();
+    if (hi > lo) { g_at_spark.lo = lo; g_at_spark.hi = hi; }
+    return 1;
+}
+/* a place in the world on the screen (pixels of 640 x 448), as the game works it out (fn_8015EB54) */
+static int on_screen(const float *p, float *x, float *y) {
+    const float *m = g_view_m;
+    float w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+    if (!(w > 0.01f)) return 0;
+    *x = (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) / w;
+    *y = (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) / w;
+    return isfinite(*x) && isfinite(*y);
+}
+static void add_move(GxTurn *t, uint32_t lo, uint32_t hi, float dx, float dy) {
+    if (hi <= lo) return;
+    t->move[t->nmove].lo = lo; t->move[t->nmove].hi = hi;
+    t->move[t->nmove].dx = dx; t->move[t->nmove].dy = dy;
+    t->nmove++;
+}
+/* what moves, and how far, with the view of the player at obj turned by deg */
+static void moves(GxTurn *t, uint32_t obj, float deg) {
+    t->nmove = 0;
+    float dx = g_cross_then - g_cross_now, lx = dx, ly = 0, a = -deg / DEG, ox = rdfl(obj + 0x70), oz = rdfl(obj + 0x78);
+    for (int i = 0; i < g_nmark; i++) { /* the world goes round the player the other way. (Before the crosshair: the ring's among it) */
+        const float *p = g_mark[i].p;
+        float x = p[0] - ox, z = p[2] - oz, x0 = 0, y0 = 0, x1, y1, mx = 2000, my = 0; /* (2000: behind the camera now) */
+        float q[3] = {ox + x * cosf(a) + z * sinf(a), p[1], oz + z * cosf(a) - x * sinf(a)};
+        if (on_screen(p, &x0, &y0) && on_screen(q, &x1, &y1)) { mx = x1 - x0; my = y1 - y0; }
+        add_move(t, g_mark[i].lo, g_mark[i].hi, mx, my);
+        if (i + 1 == g_lock) { lx = mx; ly = my; }
+        if (getenv("SFA_AIM_LOG")) printf("[mark] %u %d%s at %.1f %.1f move %.1f %.1f\n", g_n, i, i + 1 == g_lock ? " ring" : "", x0, y0, mx, my);
+    }
+    add_move(t, g_at_spark.lo, g_at_spark.hi, lx, ly);
+    add_move(t, g_at_cross.lo, g_at_cross.hi, dx, 0);
+    if (getenv("SFA_AIM_LOG")) printf("[move] %u deg %.3f cross %.1f now %.1f then %.1f\n", g_n, deg, g_cross_x, g_cross_now, g_cross_then);
+}
+
 /* bots.c, as the frame is sent: how the picture of this player's view is turned (GxTurn), 0: not */
 int aim_turn(uint32_t obj, int port, int on_foot, GxTurn *t) {
     static int env = -1;
@@ -129,8 +246,7 @@ int aim_turn(uint32_t obj, int port, int on_foot, GxTurn *t) {
         w[k] = rdfl(obj + 0x70 + 4 * (uint32_t)k) - rdfl(v + 0x50 + 4 * (uint32_t)k);
     }
     for (int k = 0; k < 3; k++) piv[k] = ax[k][0] * w[0] + ax[k][1] * w[1] + ax[k][2] * w[2];
-    t->cross_x = 320.0f + g_cross_now;
-    t->cross_dx = g_cross_then - g_cross_now;
+    moves(t, obj, deg);
     /* the camera goes round the player by deg: what it sees goes round by -deg */
     float a = -deg / DEG, c = cosf(a), n = sinf(a), k1 = 1 - c;
     float m[3][3] = {{c + u[0] * u[0] * k1, u[0] * u[1] * k1 - u[2] * n, u[0] * u[2] * k1 + u[1] * n},
@@ -148,6 +264,42 @@ int aim_turn(uint32_t obj, int port, int on_foot, GxTurn *t) {
 /* (testing) SFA_TEST_STICK=<frame>:<x>:<y>:<c x>:<c y>:<buttons hex>,...: in a match, port 1's controller from that
  * frame of the match on. SFA_TEST_LATE=<n>: the game gets it n frames later, as online. SFA_AIM_LOG=1: the views and
  * the turns. SFA_INSTANT_AIM=0: no instant aim. */
+/* SFA_TEST_FACE=<degrees>: from frame 360 on it weaves that far to each side of the nearest other player instead, put next
+ * to them, with Z held for 4 seconds of every 8. */
+uint32_t bots_player_obj(int port);
+static void face_pad(uint32_t t, uint8_t *p) {
+    uint32_t me = rd32(0x80385D38u) - 1u, o = me < 4 ? bots_player_obj((int)me) : 0;
+    float best = 1e9f, yaw = 0;
+    uint32_t near_ = 0;
+    if (!ppc_is_ram(o)) return;
+    for (int k = 0; k < 4; k++) {
+        uint32_t e = bots_player_obj(k);
+        if (k == (int)me || !ppc_is_ram(e)) continue;
+        float dx = rdfl(e + 0x70) - rdfl(o + 0x70), dz = rdfl(e + 0x78) - rdfl(o + 0x78), d = hypotf(dx, dz);
+        if (d < best) { best = d; near_ = e; yaw = atan2f(dx, dz) * DEG; }
+    }
+    if (best > 1e8f) return;
+    if (best > 30 && t % 60 == 0) { /* put next to them (every copy of the position in the object) */
+        uint32_t was[3], to[3];
+        float at[3] = {12, 1, 6};
+        if (getenv("SFA_TEST_FACE_AT")) sscanf(getenv("SFA_TEST_FACE_AT"), "%f:%f:%f", at, at + 1, at + 2);
+        for (uint32_t i = 0; i < 3; i++) {
+            was[i] = rd32(o + 0x70 + 4 * i);
+            to[i] = f2u(rdfl(near_ + 0x70 + 4 * i) + at[i]);
+        }
+        for (uint32_t f = 0; f < 0xC00; f += 4)
+            if (fabsf(rdfl(o + f) - u2f(was[0])) < 0.6f && fabsf(rdfl(o + f + 4) - u2f(was[1])) < 2.5f && fabsf(rdfl(o + f + 8) - u2f(was[2])) < 0.6f) {
+                printf("[face] copy +%X\n", f);
+                for (uint32_t i = 0; i < 3; i++) wr32(o + f + 4 * i, to[i]);
+            }
+    }
+    float err = wrapd(yaw + (float)atof(getenv("SFA_TEST_FACE")) * sinf((float)t * 0.06f) - atan2f(rdfl(o + 0x60), rdfl(o + 0x68)) * DEG);
+    float x = -err * 9;
+    p[2] = (uint8_t)(int8_t)(x > 100 ? 100 : x < -100 ? -100 : x);
+    if (getenv("SFA_TEST_FACE_HOLD") && t % 240 > 20) { unsigned b = (unsigned)strtoul(getenv("SFA_TEST_FACE_HOLD"), NULL, 16); p[0] |= (uint8_t)(b >> 8); p[1] |= (uint8_t)b; if (b & 0x20) p[7] = 255; }
+    if (t % 480 >= 240) { p[1] |= 0x10; p[3] = (uint8_t)(int8_t)(40 * sinf((float)t * 0.03f)); }
+    if (t % 60 == 0) printf("[face] %u me %.1f %.1f nearest %.1f err %.1f\n", g_n, rdfl(o + 0x70), rdfl(o + 0x78), best, err);
+}
 static void test_pad(uint32_t t, uint8_t *p) {
     memset(p, 0, 12);
     for (const char *e = getenv("SFA_TEST_STICK"); e && *e;) {
@@ -175,6 +327,14 @@ void aim_test_pads(uint32_t status) {
     uint8_t p[12], next[AIM_MAX][12];
     test_pad(t - (uint32_t)late, p);
     for (int i = 0; i < late; i++) test_pad(t - (uint32_t)late + 1 + (uint32_t)i, next[i]);
+    if (getenv("SFA_TEST_FACE") && t >= 360) {
+        static uint8_t q[AIM_MAX + 1][12]; /* the newest is the one pressed now, `late` frames before the game gets it */
+        memmove(q, q + 1, sizeof q - 12);
+        memset(q[AIM_MAX], 0, 12);
+        face_pad(t, q[AIM_MAX]);
+        memcpy(p, q[AIM_MAX - late], 12);
+        for (int i = 0; i < late; i++) memcpy(next[i], q[AIM_MAX - late + 1 + i], 12);
+    }
     for (uint32_t i = 0; i < 10; i++) wr8(status + i, p[i]);
     extern int g_netplay;
     if (!g_netplay) aim_inputs(p, (const uint8_t (*)[12])next, late);
@@ -198,3 +358,4 @@ void aim_log_view(uint32_t player, int port) {
     if (ppc_is_ram(player)) for (int i = 0; i < 16; i++) printf(" %.4f", rdfl(player + 0x40 + 4 * (uint32_t)i));
     printf("\n");
 }
+

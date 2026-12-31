@@ -100,7 +100,12 @@ int g_det;
 uint64_t g_vtime;
 #define DET_TICKS_PER_BACKEDGE 3u /* time base ticks (1/40.5 MHz) per loop iteration: about 36 CPU cycles */
 static int g_budget_start = 4096;
+/* Drawing takes no game time (netplay). Each machine draws less of the other players' views than of its own, and a
+ * slow one leaves out some pictures (bots.c), so the back-edges spent on drawing differ from machine to machine:
+ * between rt_time_freeze(1) and (0) they aren't counted, and an interrupt raised meanwhile waits for the end. */
+static int g_frozen, g_frozen_raise, g_frozen_left;
 static void set_budget(int v) {
+    if (g_frozen) { if (v == 0) g_frozen_raise = 1; return; }
     if (g_det) {
         int done = g_budget_start - g_safepoint_budget; /* back-edges since the budget was last set */
         if (done > 0) g_vtime += (uint64_t)done * DET_TICKS_PER_BACKEDGE;
@@ -111,8 +116,22 @@ static void set_budget(int v) {
 /* the virtual time base now: what's banked plus the back-edges since (the guest reads it in tight loops,
  * e.g. AIInit timing the audio sample counter, so it has to move between safepoints too) */
 uint64_t rt_vtime_now(void) {
-    int done = g_budget_start - g_safepoint_budget;
+    int done = g_budget_start - (g_frozen ? g_frozen_left : g_safepoint_budget);
     return g_vtime + (done > 0 ? (uint64_t)done * DET_TICKS_PER_BACKEDGE : 0);
+}
+
+void rt_time_freeze(int on) {
+    if (!g_det) return;
+    if (on) {
+        if (g_frozen++) return;
+        g_frozen_left = g_safepoint_budget;
+        g_frozen_raise = 0;
+        g_safepoint_budget = 0x7FFFFFFF;
+    } else {
+        if (!g_frozen || --g_frozen) return;
+        g_safepoint_budget = g_frozen_left;
+        if (g_frozen_raise) set_budget(0);
+    }
 }
 
 Ctx *rt_current_ctx(void) { return t_self ? t_self->c : NULL; }

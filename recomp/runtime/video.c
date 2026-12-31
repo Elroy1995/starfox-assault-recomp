@@ -553,6 +553,7 @@ static int g_dump;
  * Guest-visible sizes stay the same; only the GL framebuffer, scissor, EFB copy textures and
  * presenting are scaled. 0 asked = from the window height at startup. */
 static int g_rs = 1, g_rs_asked = -1;
+int video_res_scale(void) { return g_rs; }
 /* Where the game's picture goes in the window: as big as fits, in the shape of a TV picture (4:3, or 16:9 in
  * widescreen). The game copies 448 lines, not 480, and a TV (or Dolphin) stretches them over its whole
  * height; kept at their own shape they were a little wider than the TV's, so a 16:9 screen got bars above
@@ -616,28 +617,37 @@ GxFrame *video_new_frame(uint32_t number) {
     f->nverts = f->nbatches = f->nuploads = f->nclears = f->nefb_copies = f->nevents = 0;
     memset(f->copy_rect, 0, sizeof f->copy_rect);
     f->copy = NULL;
+    f->drop = 0;
     f->number = number;
     return f;
 }
 
+/* moves the texture uploads of a frame that won't be drawn, `old`, to `frame`, before frame's own; frees it */
+static void take_uploads(GxFrame *frame, GxFrame *old) {
+    uint32_t n = frame->nuploads + old->nuploads;
+    if (old->nuploads) {
+        if (n > frame->cap_uploads) {
+            frame->cap_uploads = n + 64;
+            frame->uploads = realloc(frame->uploads, sizeof *frame->uploads * frame->cap_uploads);
+        }
+        memmove(frame->uploads + old->nuploads, frame->uploads, sizeof *frame->uploads * frame->nuploads);
+        memcpy(frame->uploads, old->uploads, sizeof *frame->uploads * old->nuploads);
+        frame->nuploads = n;
+        old->nuploads = 0;
+    }
+    free_frame(old);
+}
+
 void video_submit(GxFrame *frame) {
+    static GxFrame *held; /* a frame left out (gx_hide(3)): its uploads go with the next one */
     if (!g_qlock) { /* --no-video: nothing renders, drop the frame */
         free_frame(frame);
         return;
     }
+    if (held) { take_uploads(frame, held); held = NULL; }
+    if (frame->drop) { held = frame; return; }
     SDL_LockMutex(g_qlock);
-    if (g_pending_frame) { /* renderer is behind: keep its uploads, drop the old frame's draws */
-        GxFrame *old = g_pending_frame;
-        for (uint32_t i = 0; i < old->nuploads; i++) {
-            if (frame->nuploads == frame->cap_uploads) {
-                frame->cap_uploads = frame->cap_uploads ? frame->cap_uploads * 2 : 64;
-                frame->uploads = realloc(frame->uploads, sizeof *frame->uploads * frame->cap_uploads);
-            }
-            frame->uploads[frame->nuploads++] = old->uploads[i];
-        }
-        old->nuploads = 0;
-        free_frame(old);
-    }
+    if (g_pending_frame) take_uploads(frame, g_pending_frame); /* renderer is behind: keep its uploads, drop the old frame's draws */
     g_pending_frame = frame;
     SDL_CondSignal(g_qcond);
     SDL_UnlockMutex(g_qlock);

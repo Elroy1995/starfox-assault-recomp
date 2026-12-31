@@ -123,6 +123,9 @@ VIWaitForRetrace
 # fn_800FA400: cubic Bezier curve length, summed over 1,000 steps. hle.c does the same float operations natively;
 # when Mission 1's fleet is set up the game measures ~680 curves at once, which made a 25-42 ms frame.
 fn_800FA400
+# fn_80092E60(model, slot, matrix, colour): draws a posed model in one colour. Story mode's player gets their shadow
+# with it, from a simple model that Falco's, Slippy's and Krystal's story packs lack: they cast it themselves (hle.c).
+skip fn_80092E60
 # fn_80169524(model ID): the model registry search (debugging: SFA_TRACE_ID=<hex> logs who looks an ID up).
 entry fn_80169524
 # Mission 3 is on rails (its camera object, fn_800AC854, carries player 1) and game info +0x14A bit 4 makes the ordinary players'
@@ -166,6 +169,16 @@ skip fn_800A8774
 # (bots.c: one person against bots, or netplay) it's drawn with the one-player layout instead of the split
 # screen's, which put it in the middle of the top-left quarter.
 skip fn_801020C8
+# Instant aim in VS online (aim.c) moves the crosshair and the markers on others with the turned view, so it notes where in
+# the frame's drawing they are: fn_800335CC draws a player's crosshair, charge gauge and ammunition, fn_800372E0(port, x,
+# y, ...) one part of it (called from 0x80033C20: the ring on the locked target), fn_800EA074 the sparks around that,
+# fn_8005AE7C(port, position, ...) the diamond marking another player, their vehicle or an object.
+skip fn_800335CC
+skip fn_800372E0
+skip fn_800EA074
+skip fn_8005AE7C
+# fn_80072658(pass) draws a piece of the level: left out of the other players' views in VS online (bots.c)
+skip fn_80072658
 # fn_800796A4(parent, port, character, pos, rot, vehicle): creates a player. coop.c (story co-op) adds a second
 # player on port 1 when a story on-foot part creates player 1.
 skip fn_800796A4
@@ -175,6 +188,6 @@ entry fn_8003E968
 # offset (lbl_802D7E28/38[port], which the rest of the HUD adds): coop.c adds player 2's.
 skip fn_800FC718
 # fn_801751BC: sends the frame's display lists (coop.c: SFA_COOP_DLSTAT logs how full their buffer got).
-entry fn_801751BC
+skip fn_801751BC
 # fn_80174078(size, a, b): the display-list buffer, at boot; with story co-op on, coop.c makes it 8 MB.
 skip fn_80174078

@@ -11,7 +11,7 @@
  * the others. Before the game starts the host sends its settings (60 fps, input delay, player count)
  * and its memory card saves; a joining player plays on a copy of those (user/netplay/card_a), so menus
  * and unlocks match and their own saves aren't touched. About once a second every copy reports a
- * sampled hash of main RAM for the same frame; a mismatch means the games drifted apart (logged).
+ * hash of the game's state for the same frame; a mismatch means the games drifted apart (logged).
  *
  * Started from the start screen's Online page (launcher.c: netplay_host_start / netplay_join_start run
  * the connecting on a thread, netplay_status reports it), or for testing with
@@ -182,6 +182,12 @@ static uint8_t *recv_msg(sock_t s, int *type, uint32_t *len) {
 
 /* ---- handshake ------------------------------------------------------------------------------------------ */
 extern int g_force_60fps;
+int video_res_scale(void); /* video.c */
+/* for a computer too slow for the match: what would help it (the frame rate is the host's setting) */
+static const char *slow_pc_advice(void) {
+    if (video_res_scale() > 1) return "A lower resolution may help.";
+    return g_force_60fps > 0 ? "The host can choose 30 fps, which is easier to run." : "Closing other programs may help.";
+}
 extern int g_det;
 extern const char *g_card_dir_override;
 
@@ -1161,8 +1167,8 @@ static int pump_one(int i) {
         char who[40], t[160];
         snprintf(who, sizeof who, "%.*s", (int)(len - 3 > 16 ? 16 : len - 3), (const char *)b + 3);
         if (port == g_me)
-            snprintf(t, sizeof t, pc ? "Your game can't keep up and slows the match down. A lower resolution may help."
-                                     : "Your connection is slowing the match down.");
+            snprintf(t, sizeof t, "%s%s", pc ? "Your game can't keep up and slows the match down. " : "Your connection is slowing the match down.",
+                     pc ? slow_pc_advice() : "");
         else
             snprintf(t, sizeof t, "Waiting on %s (player %d): %s.", who, port + 1, pc ? "their game can't keep up" : "their connection is slow");
         printf("[netplay] %s\n", t);
@@ -1171,7 +1177,8 @@ static int pump_one(int i) {
     } else if (type == MSG_LAG && len >= 1 && b[0] == 1 && g_relay) { /* the room server took this game out: too slow */
         printf("[netplay] taken out of the match: the others kept waiting on this game\n");
         fflush(stdout);
-        SDL_setenv("SFA_ROOM_NOTE", len >= 2 && b[1] == 2 ? "Your game ran too slowly for that match, so you were taken out. Try a lower resolution."
+        SDL_setenv("SFA_ROOM_NOTE", len >= 2 && b[1] == 2 ? video_res_scale() > 1 ? "Your game ran too slowly for that match, so you were taken out. Try a lower resolution."
+                                               : "Your game ran too slowly for that match, so you were taken out. A room at 30 fps is easier to run."
                                                           : "Your connection was too slow for that match, so you were taken out of it.", 1);
         free(b);
         leave_match();
@@ -1274,12 +1281,58 @@ static void wait_for(uint32_t frame, int secs) {
     }
 }
 
-/* a sampled hash of main RAM: every 64th 8-byte word (enough to notice two games drifting apart) */
-static uint64_t ram_hash(void) {
-    const uint64_t *w = (const uint64_t *)g_mem;
-    uint64_t h = 1469598103934665603ull;
-    for (uint32_t i = 0; i < PPC_GAME_MEM_SIZE / 8; i += 64) h = (h ^ w[i]) * 1099511628211ull;
+/* A hash of the game's state, enough to notice two games drifting apart: the virtual time, the game's random number
+ * (0x80385AA0), its settings, scores and clock (0x802A2B60), and in a match the players. Not all of its memory: what
+ * drawing leaves there differs, as each machine draws less of the others' views than of its own (bots.c). */
+static uint64_t hash_words(uint64_t h, uint32_t a, uint32_t len) {
+    for (uint32_t i = 0; i < len; i += 4) h = (h ^ rd32(a + i)) * 1099511628211ull;
     return h;
+}
+static uint64_t game_hash(void) {
+    extern uint64_t rt_vtime_now(void);
+    extern uint32_t g_game_state;
+    uint32_t bots_player_obj(int port);
+    uint64_t part[7] = {rt_vtime_now(), hash_words(1469598103934665603ull, 0x80385AA0u, 4), hash_words(1469598103934665603ull, 0x802A2B60u, 0x200)};
+    for (int p = 0; p < 4 && g_game_state == 22; p++) {
+        uint32_t o = bots_player_obj(p);
+        if (ppc_is_ram(o)) part[3 + p] = hash_words(1469598103934665603ull, o + 0x50u, 0xB0);
+    }
+    if (getenv("SFA_HASH_LOG")) {
+        printf("[hash] %u:", (unsigned)g_frame);
+        for (int i = 0; i < 7; i++) printf(" %016llx", (unsigned long long)part[i]);
+        printf("\n");
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 7; i++) h = (h ^ part[i]) * 1099511628211ull;
+    return h;
+}
+
+/* A computer too slow for the match (an online game waits for its slowest player) keeps the game itself at full speed
+ * and leaves out some pictures: bots.c asks as it starts drawing this player's view. Up to two pictures in a row at 60
+ * fps (20 a second at worst), one at 30. What counts is the time this machine worked on the last frames, not waiting
+ * for others or sleeping, over what a frame may take. SFA_NO_DROP=1 (testing): never; SFA_TEST_DROP=1: whenever it may. */
+static double g_debt; /* seconds behind */
+static unsigned g_drops, g_drop_run;
+static void frame_worked(double t) {
+    extern double g_det_slept;
+    static double t0, waited0, slept0;
+    double w = g_waited - waited0, s = g_det_slept - slept0, budget = rd32(0x80385AF4u) == 60 ? 1 / 59.94 : 2 / 59.94;
+    if (w < 0) w = g_waited; /* (both start over every 600 frames) */
+    if (s < 0) s = g_det_slept;
+    double busy = t0 > 0 ? t - t0 - w - s : 0;
+    t0 = t; waited0 = g_waited; slept0 = g_det_slept;
+    g_debt += busy - budget;
+    if (g_debt < -0.5 * budget) g_debt = -0.5 * budget;
+    if (g_debt > 4 * budget) g_debt = 4 * budget;
+}
+int net_behind(void) {
+    static int off = -1, test;
+    if (off < 0) { off = getenv("SFA_NO_DROP") != NULL; test = getenv("SFA_TEST_DROP") != NULL; }
+    int f60 = rd32(0x80385AF4u) == 60;
+    if (off || g_drop_run >= (f60 ? 2u : 1u) || !(test || g_debt > (f60 ? 0.35 : 0.5) / 59.94)) { g_drop_run = 0; return 0; }
+    g_drop_run++;
+    g_drops++;
+    return 1;
 }
 
 /* ---- the seamless start --------------------------------------------------------------------------------- */
@@ -1497,6 +1550,7 @@ void netplay_pads(uint32_t status) {
         video_toast(g_me == 0 ? "You're the host: you pick the stage and start the match. To leave: Back / View (Esc), or hold Start."
                               : "The host picks the stage and starts the match. To leave: Back / View (Esc), or hold Start.");
     }
+    frame_worked(now_sec());
     if (f % 600 == 599) { /* (log) how much this machine waited for the others: stutter, if it's a lot */
         static double t_last;
         double t = now_sec(), fps = t_last > 0 ? 600 / (t - t_last) : 0;
@@ -1506,7 +1560,7 @@ void netplay_pads(uint32_t status) {
         double busy = t_last > 0 ? (t - t_last - g_waited - g_det_slept) / 600 * 1000 : 0;
         g_det_slept = 0;
         t_last = t;
-        char line[240];
+        char line[280];
         if (g_timed)
             snprintf(line, sizeof line, "%.1f fps; waited on %u frames, %.0f ms in all, longest %.0f ms; delay %d (%u changes); "
                      "%d behind, %d waiting, lead %d; caught up %u times; busy %.1f ms/frame", fps, g_waits, g_waited * 1000,
@@ -1515,9 +1569,12 @@ void netplay_pads(uint32_t status) {
         snprintf(line, sizeof line, "%.1f fps; waited on %u frames, %.0f ms in all, longest %.0f ms; margin %.1f frames here, %.1f there; "
                  "slowed %.0f ms; delay %d (%u changes); busy %.1f ms/frame", fps, g_waits, g_waited * 1000, g_waited_most * 1000, g_my_margin,
                  g_their_margin[g_me == 0 ? 1 : 0], g_slowed * 1000, g_delay, g_delay_changes, busy);
+        size_t ln = strlen(line);
+        snprintf(line + ln, sizeof line - ln, "; %u pictures left out", g_drops);
+        g_drops = 0;
         printf("[netplay] last 10 s: %s\n", line);
         if (g_relay && !g_lost) { /* the room server logs it: how a match ran, on every machine */
-            char m[270];
+            char m[320];
             int n = snprintf(m, sizeof m, "player %d, %s: %s", g_me + 1,
 #ifdef _WIN32
                              "Windows",
@@ -1575,7 +1632,7 @@ void netplay_pads(uint32_t status) {
         else dst[0] &= (uint8_t)~(P_START >> 8);
     }
     if (f % 60 == 30 && !g_lost) { /* compare hashes about once a second */
-        uint64_t h = ram_hash();
+        uint64_t h = game_hash();
         unsigned slot = (f / 60) % HSLOTS;
         g_hash_mine[slot] = h;
         g_hash_frame[slot] = f + 1;

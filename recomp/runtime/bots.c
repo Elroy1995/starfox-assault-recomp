@@ -314,11 +314,16 @@ static void solo_view(void) {
  * top of the frame's half of the buffer downwards (the word at 0x802FB050 +0x28, or +0x2C for the other half), so
  * all the entries a view makes lie between where the top was as its update began and where it is once the view is
  * flushed at the end. When the frame is sent, the entries of the other players' views are marked for the renderer
- * not to be shown (gx_hide). Nothing in the game's memory differs, so the machines stay in step. */
+ * not to be shown (gx_hide). Only what drawing leaves in the game's memory differs, so the
+ * machines stay in step. */
 static uint32_t g_vn_hi[NPLAYERS], g_vn_lo[NPLAYERS]; /* a view's entries: lo <= address < hi */
 static int g_vn_view = -1; /* the view being updated */
 static uint32_t dl_top(void) { return rd32(0x802FB050u + 0x28u + 4u * (rd32(0x80386920u) & 1u)); }
+void aim_view_begin(int port);
+void rt_time_freeze(int on); /* threads.c */
+int net_behind(void);        /* netplay.c */
 static void view_nodes_begin(int port) {
+    aim_view_begin(port);
     g_vn_view = port;
     g_vn_hi[port] = g_vn_lo[port] = dl_top();
 }
@@ -326,13 +331,17 @@ int rt_skip_80177604(Ctx *c) {
     static int inside;
     if (inside || g_vn_view < 0 || c->lr != 0x8003F1C0u) return 0;
     inside = 1;
+    if (g_net_solo) rt_time_freeze(1);
     rt_call(c, 0x80177604u); /* (the function itself: this hook lets it run while inside) */
+    if (g_net_solo) rt_time_freeze(0);
     inside = 0;
     g_vn_lo[g_vn_view] = dl_top();
     g_vn_view = -1;
     return 1;
 }
+uint32_t bots_player_obj(int port) { return g_match_ports >> port & 1 ? g_obj[port] : 0; } /* (aim.c, testing) */
 static int g_vn_hidden, g_vn_turned, g_vn_turn_on;
+static int g_drop; /* this frame's picture is left out: this machine is behind (netplay.c, net_behind) */
 static GxTurn g_vn_turn; /* instant aim (aim.c): this machine's player's view, turned */
 int aim_turn(uint32_t obj, int port, int on_foot, GxTurn *t);
 static int pose_on_foot(int port);
@@ -342,6 +351,7 @@ void view_nodes_send(void) { /* the frame starts being sent (coop.c: fn_801751BC
     uint32_t me = rd32(0x80385D38u) - 1u;
     if (me < NPLAYERS) aim_log_view(g_obj[me], (int)me);
     g_vn_turn_on = g_net_solo && g_game_state == 22 && me < NPLAYERS && aim_turn(g_obj[me], (int)me, pose_on_foot((int)me), &g_vn_turn);
+    if (g_net_solo && g_game_state == 22 && g_drop) { g_vn_hidden = 1; gx_hide(3); return; } /* (3: and the frame isn't shown) */
     if (!g_vn_hidden) return;
     g_vn_hidden = 0;
     gx_hide(0);
@@ -349,6 +359,7 @@ void view_nodes_send(void) { /* the frame starts being sent (coop.c: fn_801751BC
 void rt_hook_8015BBF0(Ctx *c) { /* GXCallDisplayList */
     uint32_t solo = rd32(0x80385D38u), n = c->r[30];
     if (!g_net_solo || c->lr != 0x80175244u || g_game_state != 22 || !solo) return;
+    if (g_drop) return;
     int hide = 0;
     for (uint32_t p = 0; p < NPLAYERS; p++)
         if (p != solo - 1 && n >= g_vn_lo[p] && n < g_vn_hi[p]) hide = 1;
@@ -369,7 +380,10 @@ void rt_hook_8003ED3C(Ctx *c) {
     }
     if (!g_solo || !solo || solo > NPLAYERS || !ppc_is_ram(cam)) return;
     uint32_t idx = rd32(cam + 0x114);
-    if (idx >= NPLAYERS) return;
+    if (idx >= NPLAYERS) {
+        if (g_net_solo && g_game_state == 22 && !g_player_cams) g_drop = net_behind(); /* the fly-over */
+        return;
+    }
     g_hidden_view = idx != solo - 1;
     static int dbg = -1, dbg_n;
     if (dbg < 0) dbg = getenv("SFA_NET_SOLO_DEBUG") != NULL;
@@ -378,6 +392,7 @@ void rt_hook_8003ED3C(Ctx *c) {
     if (idx != solo - 1) { r[0] = 1000.0f; r[1] = 1000.0f; r[2] = 64.0f; r[3] = 44.0f; r[4] = 0.85f; }
     if (g_net_solo) { r[0] = r[1] = 0.0f; r[2] = 640.0f; r[3] = 448.0f; r[4] = 1.0f; } /* netplay: all alike */
     if (g_net_solo) view_nodes_begin((int)idx);
+    if (g_net_solo && idx == solo - 1) g_drop = net_behind();
     wr32(cam + 0x24C, solo);
     for (int k = 0; k < 5; k++) wr32(cam + 0x250 + 4 * (uint32_t)k, f2u(r[k]));
     wr32(cam + 0x264, 1);
@@ -396,9 +411,29 @@ void rt_hook_8003ED3C(Ctx *c) {
  * the function then does nothing itself. Measured on Katina Outpost: 60 fps with the game thread idle a
  * third of the time, and the bots' damage as in full matches. SFA_VS_DRAW_HIDDEN=1 (testing) draws
  * those views in full. */
+/* Netplay: drawing the level (fn_80072658, a pass per piece) is nearly nine tenths of a view's work, 3 ms of the 16.7
+ * for each other player's view on a slow PC, and nothing but itself and the graphics state uses what it writes to the
+ * game's memory (checked by marking all of it and logging who reads it: only drawing). So it's left out of the views
+ * that aren't shown, and of this player's own in a frame whose picture is left out (g_drop). The other passes always
+ * run: some place models that shots start from (below). SFA_NET_DRAW_ALL=1 (testing) draws it all. */
+static int g_net_walk; /* in a view's walk now */
+int rt_skip_80072658(Ctx *c) {
+    (void)c;
+    static int all = -1;
+    if (all < 0) all = getenv("SFA_NET_DRAW_ALL") != NULL;
+    return g_net_solo && g_net_walk && (g_hidden_view || g_drop) && !all;
+}
 int rt_skip_8003CA20(Ctx *c) {
     static int draw = -1;
-    if (g_net_solo) return 0; /* netplay: drawn in full (rt_skip_8003ED3C hides the view) */
+    if (g_net_solo) { /* netplay: every pass, but no game time passes, and not the level (rt_skip_80072658) */
+        if (g_net_walk || c->lr != 0x8003F1B0u) return 0;
+        g_net_walk = 1;
+        rt_time_freeze(1);
+        rt_call(c, 0x8003CA20u);
+        rt_time_freeze(0);
+        g_net_walk = 0;
+        return 1;
+    }
     if (draw < 0) draw = getenv("SFA_VS_DRAW_HIDDEN") && atoi(getenv("SFA_VS_DRAW_HIDDEN")) != 0;
     if (!g_hidden_view || draw || g_net_solo || c->lr != 0x8003F1B0u) return 0;
     uint32_t n = c->r[3], ret = c->lr;

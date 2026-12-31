@@ -1045,6 +1045,57 @@ void rt_hook_8005ECA4(Ctx *c) {
  * portraits are in it); the pilots' are below that one, so they stay too */
 void rt_hook_80016ED0(Ctx *c) { c->r[3] += (uint32_t)g_story_packs; }
 
+/* The player's shadow in story mode: fn_800A33BC draws a simple model of the pilot (the second of their pair in
+ * 0x8022BE28) in one colour into the shadow picture, seen from the light, with fn_80092E60(model, pose slot, place,
+ * colour); their weapon follows. Falco's, Slippy's and Krystal's story packs (62-64) don't have that model, so only
+ * the weapon cast a shadow. For them the body itself is drawn there, and the head, which is a model of its own
+ * (0x8022BE58), at its joint as fn_80077D3C puts it; both with the simple model's skeleton (player+0x354). */
+static int model_loaded(Ctx *c, uint32_t id) {
+    Ctx saved = *c;
+    c->r[3] = id;
+    F_fn_80169320(c);
+    int there = c->r[3] != 0;
+    *c = saved;
+    return there;
+}
+int rt_skip_80092E60(Ctx *c) {
+    if (c->lr != 0x800A3690u || model_loaded(c, c->r[3])) return 0;
+    uint32_t player = c->r[30], ch = rd8(player + 0x1FB), skel = rd32(player + 0x354), place = c->r[5], colour = c->r[6];
+    if (ch > 5 || !ppc_is_ram(skel)) return 0;
+    uint32_t body = rd16(0x8022BE28u + ch * 4), head = rd16(0x8022BE58u + ch * 4);
+    const uint32_t joints = 0x802CAFF0u, base = 0x802CD650u; /* where the game's own draw puts these matrices */
+    Ctx saved = *c;
+    uint32_t sp = c->r[1] - 0x60, m = sp + 0x20; /* room for a matrix below the caller's frame */
+    wr32(sp, c->r[1]);
+    c->r[1] = sp;
+    Ctx in = *c;
+    /* no in-view check of each part (2 is the usual), as when the body itself is drawn */
+    uint32_t check = rd32(0x80385938u);
+    wr32(0x80385938u, 0);
+#define CALL(f, a, b, d) (c->r[3] = (a), c->r[4] = (b), c->r[5] = (d), f(c), *c = in)
+    if (model_loaded(c, body)) {
+        int n = (int16_t)rd16(skel + 4);
+        for (int i = 0; i < n && i < 36; i++) {
+            CALL(F_fn_80014538, m, skel + 0x48 + (uint32_t)i * 0x30, skel + 0x708 + (uint32_t)i * 0x30);
+            CALL(F_fn_80011CCC, joints + (uint32_t)i * 0x40, m, 0);
+        }
+        CALL(F_fn_80011CCC, base, place, 0);
+        CALL(F_fn_8015D214, base, 0, 0);
+        CALL(F_fn_80162468, body, joints, colour);
+    }
+    if (model_loaded(c, head)) {
+        CALL(F_fn_80014538, m, skel + 0x198, skel + 0x858);
+        CALL(F_fn_800134B4, m, m, place);
+        CALL(F_fn_80011CCC, base, m, 0);
+        CALL(F_fn_8015D214, base, 0, 0);
+        CALL(F_fn_80162378, head, colour, 0);
+    }
+#undef CALL
+    wr32(0x80385938u, check);
+    *c = saved;
+    return 1;
+}
+
 /* fn_80169524(model ID): the model registry search (101 hash buckets at 0x802FA458, each a search tree of
  * nodes {key, lower, higher, model}; 0x802FA5EC is the end marker). */
 void rt_hook_80169524(Ctx *c) {

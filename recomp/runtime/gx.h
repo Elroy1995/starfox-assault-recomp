@@ -90,6 +90,7 @@ typedef struct GxFrame {
     uint32_t nevents;        /* next clear/copy seq */
     uint16_t copy_rect[4];   /* EFB source rectangle of the XFB copy: x, y, w, h */
     uint32_t number;
+    uint8_t drop;            /* not shown: only its texture uploads count (gx_hide(3)) */
     struct GxCopyRequest *copy; /* non-NULL: a mid-frame segment ending in an EFB-to-texture copy */
 } GxFrame;
 
@@ -153,7 +154,8 @@ void gx_profile_report(void);
 /* Instant aim (aim.c): the 3D drawn from here on (until NULL, or the end of the frame) is moved in the view by this */
 typedef struct {
     float m[3][4];
-    float cross_x, cross_dx; /* the crosshair's middle (of 640) and how far to move it */
+    int nmove; /* flat pictures that move with the turned view (the crosshair, markers on other players): those the game wrote */
+    struct { uint32_t lo, hi; float dx, dy; } move[20]; /* to lo <= address < hi, moved by dx, dy pixels (of 640 x 448) */
 } GxTurn;
 void gx_turn(const GxTurn *t);
 void gx_hide(int on); /* what's drawn from here on (until 0, or the end of the frame) is not shown */
